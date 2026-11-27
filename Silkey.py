@@ -1,0 +1,1715 @@
+import os
+import shutil
+import sys
+
+ON_WINDOWS = sys.platform == "win32"
+
+
+def resource_path(relative_path):
+    # PyInstaller 実行時は展開先、通常実行時はこのファイルの場所を基準にする
+    base = getattr(sys, "_MEIPASS", None) or os.path.dirname(
+        os.path.abspath(__file__)
+    )
+    return os.path.join(base, relative_path)
+
+
+if not ON_WINDOWS:
+    # [WSL・未使用] WSLg 向けの設定。Windows では不要なので設定しない。
+    os.environ["LIBGL_ALWAYS_SOFTWARE"] = "1"
+    os.environ["XCURSOR_SIZE"] = "12"
+
+import html
+import math
+import re
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+
+from PySide6.QtCore import (
+    QCoreApplication, QDir, QObject, QPoint, QPointF, QRect, QRectF,
+    QRunnable, QSettings, QSize, Qt, QThreadPool, QTimer, Signal,
+)
+from PySide6.QtGui import (
+    QBrush, QColor, QIcon, QImage, QImageReader,
+    QPainter, QPen, QPixmap, QPolygonF,
+)
+from PySide6.QtWidgets import (
+    QApplication, QGridLayout, QHBoxLayout, QLabel, QMainWindow,
+    QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
+    QSplitter, QStyle, QTreeView, QVBoxLayout, QWidget,
+)
+
+try:
+    from PySide6.QtGui import QFileSystemModel
+except ImportError:
+    from PySide6.QtWidgets import QFileSystemModel
+
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif")
+VIDEO_EXTS = (".avi", ".mkv", ".mp4", ".wmv", ".mpg", ".mpeg", ".mov", ".m4v", ".webm", ".flv", ".ts", ".m2ts", ".mts", ".3gp")
+VLC_PATHS = (
+    r"C:\Program Files\VideoLAN\VLC\vlc.exe",
+    r"C:\Program Files (x86)\VideoLAN\VLC\vlc.exe",
+)
+COLUMNS = 4
+BATCH_SIZE = 20
+MIN_CARD_W = 120
+GRID_SPACING = 10
+GRID_MARGIN = 10
+SCAN_WORKERS = max(1, min(4, os.cpu_count() or 2))
+CHUNK_INTERVAL = 0.1
+TITLE_LINES = 3
+TITLE_H = 52
+WIN_MOUNT = "/mnt"  # [WSL・未使用] _wsl_candidates 専用
+
+if ON_WINDOWS:
+    import ctypes
+    import winreg
+    from ctypes import wintypes
+
+    _WNDENUMPROC = ctypes.WINFUNCTYPE(
+        wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+    )
+
+STYLE = """
+#central, #grid { background-color: #0F172A; }
+QScrollArea { background-color: #0F172A; border: none; }
+#topbar { background-color: #1E293B; }
+#topbar QLabel { background: transparent; font-size: 11px; font-weight: bold; }
+#tag { color: #38BDF8; }
+#path { color: #F8FAFC; }
+#status { color: #94A3B8; }
+#empty { color: #64748B; font-size: 14px; padding: 20px; }
+QSplitter::handle { background-color: #334155; width: 4px; }
+QTreeView { background-color: #0F172A; color: #F8FAFC; border: none; font-size: 11px; }
+QTreeView::item { padding: 2px; }
+QTreeView::item:selected { background-color: #2563EB; color: #FFFFFF; }
+QMenu { background-color: #1E293B; color: #F8FAFC; border: 1px solid #334155; }
+QMenu::item { padding: 5px 24px; }
+QMenu::item:selected { background-color: #2563EB; }
+QToolTip { background-color: #1E293B; color: #F8FAFC; border: 1px solid #334155; }
+
+#toggle, #exit, #play, #popup_btn {
+    color: #FFFFFF; font-weight: bold; border: none; border-radius: 3px;
+}
+#toggle { background-color: #334155; padding: 4px 8px; font-size: 11px; text-align: left; }
+#toggle:hover { background-color: #475569; }
+#reload { background-color: #334155; border: none; border-radius: 3px; padding: 4px 8px; }
+#reload:hover { background-color: #475569; }
+#reload:pressed { background-color: #1E293B; }
+#exit { background-color: #EF4444; padding: 4px 12px; }
+#exit:hover { background-color: #DC2626; }
+#exit:pressed { background-color: #B91C1C; padding-top: 6px; padding-bottom: 2px; }
+#play { background-color: #0D9488; padding: 5px; }
+#play:hover { background-color: #0F766E; }
+#play:pressed { background-color: #115E59; padding-top: 7px; padding-bottom: 3px; }
+#play:disabled { background-color: #475569; color: #94A3B8; }
+#popup_btn { background-color: #334155; padding: 6px 12px; font-size: 12px; }
+#popup_btn:hover { background-color: #475569; }
+#popup_btn:pressed { background-color: #1E293B; }
+
+#card { background-color: #1E293B; border: 1px solid #334155; border-radius: 4px; }
+#model { color: #38BDF8; font-weight: bold; font-size: 11px; }
+#title { color: #F8FAFC; font-size: 10px; }
+#thumb { background-color: #0F172A; border: 1px inset #334155; color: #64748B; }
+#card[broken="true"] { border: 1px solid #B45309; }
+#thumb_broken {
+    background-color: #2B1D14; border: 1px solid #B45309;
+    color: #FBBF24; font-size: 12px; font-weight: bold;
+}
+"""
+
+_SPLIT_RE = re.compile(r"[\s\x80-\U0010FFFF]")
+
+
+def split_title(raw):
+    """先頭のASCIIトークンを品番、それ以外をタイトルとする。"""
+    t = raw.replace("\r", " ").replace("\n", " ").strip()
+    if not t:
+        return "（なし）", "（タイトルなし）"
+    m = _SPLIT_RE.search(t)
+    idx = m.start() if m else len(t)
+    if idx == 0:
+        return "", t
+    model, title = t[:idx].strip(), t[idx:].strip()
+    if not model:
+        return "", t
+    return model, title or "（タイトルなし）"
+
+
+def make_reload_icon(size=18, dpr=1.0, color="#F8FAFC"):
+    px = int(size * dpr)
+    pm = QPixmap(px, px)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    u = px / 18.0
+    c = QPointF(px / 2, px / 2)
+    r = 6.0 * u
+    pen = QPen(QColor(color))
+    pen.setWidthF(1.9 * u)
+    pen.setCapStyle(Qt.RoundCap)
+    p.setPen(pen)
+    p.drawArc(QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r), 60 * 16, -300 * 16)
+    th = math.radians(120)
+    end = QPointF(c.x() + r * math.cos(th), c.y() - r * math.sin(th))
+    tx, ty = math.sin(th), math.cos(th)
+    nx, ny = -ty, tx
+    h, w = 4.2 * u, 3.4 * u
+    tip = QPointF(end.x() + tx * h, end.y() + ty * h)
+    b1 = QPointF(end.x() + nx * w, end.y() + ny * w)
+    b2 = QPointF(end.x() - nx * w, end.y() - ny * w)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QBrush(QColor(color)))
+    p.drawPolygon(QPolygonF([tip, b1, b2]))
+    p.end()
+    pm.setDevicePixelRatio(dpr)
+    return QIcon(pm)
+
+
+@lru_cache(maxsize=1)
+def _is_wsl():
+    """WSL上で動いているか。純Linuxでは False。"""
+    if ON_WINDOWS:
+        return False
+    if os.environ.get("WSL_DISTRO_NAME"):
+        return True
+    try:
+        with open("/proc/sys/kernel/osrelease", encoding="utf-8") as f:
+            rel = f.read().lower()
+        if "microsoft" in rel or "wsl" in rel:
+            return True
+    except OSError:
+        pass
+    return os.path.exists("/mnt/c")
+
+
+def to_win_path(path):
+    if ON_WINDOWS:
+        return os.path.abspath(path)
+    if not _is_wsl():
+        # 純Linux: wslpath は無いので変換せず Linux パスのまま返す。
+        # 修正前は FileNotFoundError になり再生・コピー・フォルダ開くが全滅した。
+        return os.path.abspath(path)
+    return subprocess.run(
+        ["wslpath", "-w", os.path.abspath(path)],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+
+_vlc_cache = None
+
+
+def _vlc_from_registry():
+    hives = (
+        (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_64KEY),
+        (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_32KEY),
+        (winreg.HKEY_CURRENT_USER, 0),
+    )
+    for hive, view in hives:
+        try:
+            with winreg.OpenKey(
+                hive, r"SOFTWARE\VideoLAN\VLC", 0, winreg.KEY_READ | view
+            ) as k:
+                inst_dir = winreg.QueryValueEx(k, "InstallDir")[0]
+                p = os.path.join(inst_dir, "vlc.exe")
+        except OSError:
+            continue
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def find_vlc():
+    """VLC の実行ファイルを探す。見つかった場合のみキャッシュする。"""
+    global _vlc_cache
+    if _vlc_cache:
+        return _vlc_cache
+    if ON_WINDOWS:
+        local = os.path.join(
+            os.environ.get("LOCALAPPDATA", ""),
+            "Programs", "VideoLAN", "VLC", "vlc.exe",
+        )
+        found = next(
+            (p for p in (*VLC_PATHS, local) if os.path.exists(p)), None
+        ) or _vlc_from_registry()
+    elif _is_wsl():
+        found = next(
+            (
+                "/mnt/c/" + p[3:].replace("\\", "/")
+                for p in VLC_PATHS
+                if os.path.exists("/mnt/c/" + p[3:].replace("\\", "/"))
+            ),
+            None,
+        )
+    else:
+        found = shutil.which("vlc")
+    if found:
+        _vlc_cache = found
+    return found
+
+
+@lru_cache(maxsize=1)
+def _win_api():
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    H, UINT, INT = wintypes.HWND, wintypes.UINT, ctypes.c_int
+    u.IsWindowVisible.argtypes = [H]
+    u.IsIconic.argtypes = [H]
+    u.GetWindow.argtypes = [H, UINT]
+    u.GetWindow.restype = H
+    u.GetWindowTextLengthW.argtypes = [H]
+    u.GetWindowThreadProcessId.argtypes = [
+        H, ctypes.POINTER(wintypes.DWORD)
+    ]
+    u.ShowWindow.argtypes = [H, INT]
+    u.SetForegroundWindow.argtypes = [H]
+    u.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+    u.SetWindowPos.argtypes = [H, H, INT, INT, INT, INT, UINT]
+    u.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD,
+        wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+    ]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    return u, k
+
+
+def allow_foreground():
+    if not ON_WINDOWS:
+        return
+    _win_api()[0].AllowSetForegroundWindow(0xFFFFFFFF)
+
+
+def vlc_windows():
+    if not ON_WINDOWS:
+        return []
+    u, k = _win_api()
+    found = []
+
+    def cb(hwnd, _):
+        if (
+            u.IsWindowVisible(hwnd)
+            and not u.GetWindow(hwnd, 4)
+            and u.GetWindowTextLengthW(hwnd)
+        ):
+            pid = wintypes.DWORD()
+            u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            h = k.OpenProcess(0x1000, False, pid.value)
+            if h:
+                try:
+                    buf = ctypes.create_unicode_buffer(1024)
+                    n = wintypes.DWORD(len(buf))
+                    if (
+                        k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n))
+                        and os.path.basename(buf.value).lower() == "vlc.exe"
+                    ):
+                        found.append((hwnd, pid.value))
+                finally:
+                    k.CloseHandle(h)
+        return True
+
+    cb_proc = _WNDENUMPROC(cb)
+    u.EnumWindows(cb_proc, 0)
+    return found
+
+
+def bring_to_front(hwnd):
+    if not ON_WINDOWS:
+        return
+    u, _ = _win_api()
+    if u.IsIconic(hwnd):
+        u.ShowWindow(hwnd, 9)
+    if not u.SetForegroundWindow(hwnd):
+        flags = 0x0001 | 0x0002 | 0x0010
+        u.SetWindowPos(hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0, flags)
+        u.SetWindowPos(hwnd, ctypes.c_void_p(-2), 0, 0, 0, 0, flags)
+
+
+_LNK_FLAGS = (
+    "IDList", "LinkInfo", "Name", "RelativePath",
+    "WorkingDir", "Arguments", "IconLocation", "Unicode",
+)
+
+
+def _cstr(buf, off, wide):
+    if not 0 < off < len(buf):
+        return ""
+    if wide:
+        end = off
+        while end + 1 < len(buf) and buf[end:end + 2] != b"\0\0":
+            end += 2
+        return buf[off:end].decode("utf-16le", "replace")
+    end = buf.find(b"\0", off)
+    return buf[off:end if end >= 0 else None].decode("cp932", "replace")
+
+
+def read_lnk(lnk_path):
+    try:
+        o_bin = getattr(os, "O_BINARY", 0)
+        fd = os.open(lnk_path, os.O_RDONLY | o_bin)
+        try:
+            d = os.read(fd, 1 << 20)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        hint = "（ショートカット自身のファイル名が長すぎる）" if e.errno == 36 else ""
+        return {"error": f"読み込めない: {e}{hint}"}
+
+    u32 = lambda buf, o: int.from_bytes(buf[o:o + 4], "little")
+    if len(d) < 0x4C or u32(d, 0) != 0x4C:
+        return {"error": ".lnk 形式ではない/壊れている"}
+    flags = u32(d, 0x14)
+    res = {"flags": [n for i, n in enumerate(_LNK_FLAGS) if flags >> i & 1]}
+    pos = 0x4C
+    if flags & 0x01:
+        if pos + 2 > len(d):
+            res["error"] = "IDList が壊れている"
+            return res
+        pos += 2 + int.from_bytes(d[pos:pos + 2], "little")
+    if not flags & 0x02:
+        res["error"] = "LinkInfo なし"
+        return res
+    if pos >= len(d):
+        res["error"] = "LinkInfo が壊れている"
+        return res
+    info = d[pos:]
+    if len(info) < 28:
+        res["error"] = "LinkInfo が壊れている"
+        return res
+
+    header_size, lflags = u32(info, 4), u32(info, 8)
+    wide_hdr = header_size >= 0x24 and len(info) >= 36
+    suffix = (
+        _cstr(info, u32(info, 32), True)
+        if wide_hdr and u32(info, 32)
+        else _cstr(info, u32(info, 24), False)
+    )
+    res["suffix"] = suffix
+
+    if lflags & 0x01:
+        base = (
+            _cstr(info, u32(info, 28), True)
+            if wide_hdr and u32(info, 28)
+            else _cstr(info, u32(info, 16), False)
+        )
+        res["local_base"] = base
+        if base:
+            res["target"] = (
+                base.rstrip("\\") + "\\" + suffix if suffix else base
+            )
+
+    if lflags & 0x02 and u32(info, 20):
+        net_off = u32(info, 20)
+        if net_off < len(info):
+            net = info[net_off:]
+            if len(net) >= 20:
+                name_off = u32(net, 8)
+                wide_net = (
+                    name_off > 0x14 and len(net) >= 24 and u32(net, 20)
+                )
+                name = (
+                    _cstr(net, u32(net, 20), True)
+                    if wide_net
+                    else _cstr(net, name_off, False)
+                )
+                res["net_name"] = name
+                if u32(net, 4) & 0x01 and u32(net, 12):
+                    dev_wide = len(net) >= 28 and bool(u32(net, 24))
+                    dev_off = u32(net, 24) if dev_wide else u32(net, 12)
+                    res["net_device"] = _cstr(net, dev_off, dev_wide)
+                if name:
+                    res["net_target"] = (
+                        name.rstrip("\\") + "\\" + suffix if suffix else name
+                    )
+
+    if "target" not in res and "net_target" not in res:
+        res["error"] = "リンク先パスを取り出せない"
+    return res
+
+
+def _wsl_candidates(win_path):
+    if ON_WINDOWS:
+        yield win_path
+        return
+    if os.path.exists(win_path):
+        yield win_path
+    simple = None
+    m = re.match(r"^([A-Za-z]):[\\/]*(.*)$", win_path)
+    if m:
+        drive = m.group(1).lower()
+        rest = m.group(2).replace("\\", "/")
+        simple = f"{WIN_MOUNT}/{drive}/{rest}"
+        yield simple
+    try:
+        p = subprocess.run(
+            ["wslpath", "-u", win_path],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+    except Exception:
+        return
+    if p and p != simple:
+        yield p
+
+
+def _find_media(path):
+    """フォルダ直下から動画と画像を1つずつ選ぶ。"""
+    video = image = vkey = ikey = None
+    with os.scandir(path) as it:
+        for e in it:
+            n = e.name.lower()
+            if n.startswith(".") or not e.is_file():
+                continue
+            if n.endswith(VIDEO_EXTS):
+                if vkey is None or n < vkey:
+                    vkey, video = n, e.path
+            elif n.endswith(IMAGE_EXTS):
+                if ikey is None or n < ikey:
+                    ikey, image = n, e.path
+    return video, image
+
+
+def _media_for_path(path):
+    """フォルダなら中から、ファイルならそれ自体をメディアとして返す。"""
+    if os.path.isfile(path):
+        n = os.path.basename(path).lower()
+        if n.endswith(VIDEO_EXTS):
+            return path, None
+        if n.endswith(IMAGE_EXTS):
+            return None, path
+        return None, None
+    return _find_media(path)
+
+
+def scan_folder(title, path):
+    try:
+        video, image = _media_for_path(path)
+    except OSError:
+        return None, True
+    if video:
+        return {"title": title, "image_path": image, "video_path": video}, False
+    return None, False
+
+
+def _broken_item(title, reason, label, link=None, lnk_path=None):
+    return {
+        "title": title,
+        "image_path": None,
+        "video_path": None,
+        "link": link,
+        "broken": reason,
+        "broken_label": label,
+        "lnk_path": lnk_path,
+    }
+
+
+def scan_entry(title, path, is_lnk):
+    if not is_lnk:
+        return scan_folder(title, path)
+    r = read_lnk(path)
+    win = r.get("target") or (r.get("net_target") if ON_WINDOWS else None)
+    if not win:
+        net = r.get("net_target")
+        reason = (
+            "ネットワーク先のショートカットのため WSL から開けません"
+            if net
+            else r.get("error") or "リンク先パスを取り出せません"
+        )
+        return (
+            _broken_item(
+                title, reason, "ショートカットを\n読み取れません", net, path
+            ),
+            False,
+        )
+    last = None
+    for target in _wsl_candidates(win):
+        try:
+            video, image = _media_for_path(target)
+        except OSError as e:
+            if last is None or not isinstance(e, FileNotFoundError):
+                last = e
+            continue
+        item = (
+            {
+                "title": title,
+                "image_path": image,
+                "video_path": video,
+                "link": target,
+            }
+            if video
+            else None
+        )
+        return item, False
+    if last is None or isinstance(last, FileNotFoundError):
+        reason, label = "リンク先が見つかりません", "リンク先が\n見つかりません"
+    else:
+        hint = "（名前が長すぎる）" if last.errno == 36 else ""
+        reason = f"リンク先を開けません: {last.strerror or last}{hint}"
+        label = "リンク先を\n開けません"
+    return _broken_item(title, reason, label, win, path), False
+
+
+def scan_entry_safe(title, path, is_lnk, is_cancelled=None):
+    """想定外の例外でスキャン全体が止まらないよう、失敗は壊れカードとして返す。"""
+    if is_cancelled and is_cancelled():
+        return None, False
+    try:
+        return scan_entry(title, path, is_lnk)
+    except Exception as e:
+        return (
+            _broken_item(
+                title,
+                f"読み取り中に内部エラー: {e}",
+                "読み取りに\n失敗しました",
+                None,
+                path if is_lnk else None,
+            ),
+            False,
+        )
+
+
+class WorkerSignals(QObject):
+    chunk = Signal(int, list)
+    scanned = Signal(int, list, list)
+    thumb = Signal(int, int, QImage)
+
+    def __init__(self):
+        super().__init__()
+        self.gen = 0
+
+
+class ScanTask(QRunnable):
+    def __init__(self, sig, gen, root):
+        super().__init__()
+        self.sig, self.gen, self.root = sig, gen, root
+
+    def run(self):
+        cancelled = lambda: self.gen != self.sig.gen
+        failed, skipped, pending, entries = [], [], [], []
+        try:
+            with os.scandir(self.root) as it:
+                for e in it:
+                    if cancelled():
+                        return
+                    if e.name.startswith("."):
+                        continue
+                    if e.is_dir():
+                        entries.append((e.name, e.path, False))
+                    elif e.name.lower().endswith(".lnk"):
+                        entries.append((e.name[:-4], e.path, True))
+        except OSError:
+            failed.append(self.root)
+        entries.sort(key=lambda t: t[0].lower())
+
+        if not entries:
+            if not cancelled():
+                self.sig.scanned.emit(self.gen, failed, skipped)
+            return
+
+        last = 0.0
+
+        def handle(t, result):
+            nonlocal pending, last
+            item, err = result
+            if item:
+                pending.append(item)
+            elif err:
+                failed.append(t[0])
+            else:
+                skipped.append(t[0])
+            now = time.monotonic()
+            if pending and now - last >= CHUNK_INTERVAL:
+                self.sig.chunk.emit(self.gen, pending)
+                pending, last = [], now
+
+        # 実測: ローカルディスクのフォルダだけなら逐次が最速
+        # (2000件で逐次 0.09s / 4スレッド 0.30s / 16スレッド 0.46s)。
+        # プールが効くのは wslpath 等の外部コマンドを呼ぶ .lnk が多い場合だけ。
+        use_pool = len(entries) >= 50 and any(
+            is_lnk for _, _, is_lnk in entries
+        )
+        if use_pool:
+            ex = ThreadPoolExecutor(
+                max(1, min(SCAN_WORKERS, len(entries)))
+            )
+            try:
+                mapped = ex.map(
+                    lambda t: scan_entry_safe(*t, cancelled), entries
+                )
+                for t, result in zip(entries, mapped):
+                    if cancelled():
+                        return
+                    handle(t, result)
+            finally:
+                ex.shutdown(wait=False, cancel_futures=True)
+        else:
+            for t in entries:
+                if cancelled():
+                    return
+                handle(t, scan_entry_safe(*t, cancelled))
+        if pending and not cancelled():
+            self.sig.chunk.emit(self.gen, pending)
+        if not cancelled():
+            self.sig.scanned.emit(self.gen, failed, skipped)
+
+
+class ThumbTask(QRunnable):
+    def __init__(self, sig, gen, idx, path, w, h, dpr):
+        super().__init__()
+        self.sig, self.gen, self.idx, self.path = sig, gen, idx, path
+        self.w, self.h, self.dpr = w, h, dpr
+
+    def run(self):
+        if self.gen != self.sig.gen:
+            return
+        img = QImage()
+        reader = QImageReader(self.path)
+        reader.setAutoTransform(True)  # EXIF Orientation を自動適用
+        size = reader.size()
+        if size.isValid() and not size.isEmpty():
+            if size.width() > self.w or size.height() > self.h:
+                reader.setScaledSize(
+                    size.scaled(self.w, self.h, Qt.KeepAspectRatio)
+                )
+            img = reader.read()
+        if not img.isNull():
+            img.setDevicePixelRatio(self.dpr)
+        if self.gen != self.sig.gen:
+            return
+        self.sig.thumb.emit(self.gen, self.idx, img)
+
+
+class ClickableLabel(QLabel):
+    clicked = Signal()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+
+    def contextMenuEvent(self, event):
+        event.ignore()
+
+
+class ElidedLabel(QLabel):
+    def __init__(self, text=""):
+        super().__init__()
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setMinimumWidth(50)
+        self.set_full_text(text)
+
+    def set_full_text(self, text):
+        self._full = text
+        self.setToolTip(text)
+        self._elide()
+
+    def _elide(self):
+        if self.width() <= 1:
+            self.setText(self._full)
+            return
+        elided = self.fontMetrics().elidedText(
+            self._full, Qt.ElideMiddle, self.width()
+        )
+        self.setText(elided)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._elide()
+
+
+class ImagePopup(QWidget):
+    BORDER = 3
+    BORDER_COLOR = "#4DA3FF"
+    DEFAULT_THUMB = (176, 116)
+
+    def __init__(self, card_idx, parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.parent_win = parent
+        self.card_idx = card_idx
+        self._pixmap = QPixmap()
+        self._last = None
+        self._timer = QTimer(self, singleShot=True, interval=30)
+        self._timer.timeout.connect(self._fit)
+
+        min_w, min_h = self._min_size()
+        self.init_w, self.init_h = min_w * 2, min_h * 2
+        self.resize(self.init_w, self.init_h)
+        p_rect = parent.rect()
+        self.move(
+            (p_rect.width() - self.init_w) // 2,
+            (p_rect.height() - self.init_h) // 2,
+        )
+
+        layout = QVBoxLayout(self)
+        b = self.BORDER
+        layout.setContentsMargins(b, b, b, b)
+        layout.setSpacing(6)
+
+        self.img_label = ClickableLabel()
+        self.img_label.setAlignment(Qt.AlignCenter)
+        self.img_label.setCursor(Qt.PointingHandCursor)
+        self.img_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.img_label.setMinimumSize(1, 1)
+        self.img_label.clicked.connect(self.close)
+        layout.addWidget(self.img_label, 1)
+
+        # 下部コントロールバー（＜、再生、＞ボタン）
+        nav = QHBoxLayout()
+        nav.setContentsMargins(0, 0, 0, 0)
+        nav.setSpacing(10)
+        self.btn_prev = self._make_btn("＜", "popup_btn", 50, lambda: self._go(-1))
+        self.btn_play = self._make_btn("再生", "play", 70, self.play_video)
+        self.btn_next = self._make_btn("＞", "popup_btn", 50, lambda: self._go(1))
+        nav.addWidget(self.btn_prev)
+        nav.addStretch()
+        nav.addWidget(self.btn_play)
+        nav.addStretch()
+        nav.addWidget(self.btn_next)
+        layout.addLayout(nav)
+
+        self.update_content()
+
+    @staticmethod
+    def _make_btn(text, name, width, slot):
+        btn = QPushButton(text)
+        btn.setObjectName(name)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setFocusPolicy(Qt.NoFocus)
+        btn.setFixedWidth(width)
+        btn.clicked.connect(slot)
+        return btn
+
+    def _min_size(self):
+        cards = self.parent_win.cards
+        if cards:
+            t = cards[0].thumb
+            return t.width(), t.height()
+        return self.DEFAULT_THUMB
+
+    def _load_source(self, path):
+        """拡大表示用の画像を読む。親ウィンドウより大きい場合は読み込み時に縮小する。"""
+        if not path:
+            return QPixmap()
+        reader = QImageReader(path)
+        reader.setAutoTransform(True)  # EXIF Orientation を自動適用
+        size = reader.size()
+        if size.isValid():
+            dpr = self.devicePixelRatioF()
+            limit = QSize(
+                int(self.parent_win.width() * dpr),
+                int(self.parent_win.height() * dpr),
+            )
+            if size.width() > limit.width() or size.height() > limit.height():
+                reader.setScaledSize(size.scaled(limit, Qt.KeepAspectRatio))
+        img = reader.read()
+        return QPixmap() if img.isNull() else QPixmap.fromImage(img)
+
+    def update_content(self):
+        cards = self.parent_win.cards
+        if not 0 <= self.card_idx < len(cards):
+            return
+        card = cards[self.card_idx]
+        item = card.item
+
+        self._pixmap = self._load_source(item.get("image_path"))
+        if self._pixmap.isNull() and card.raw_pixmap is not None:
+            self._pixmap = card.raw_pixmap
+
+        self.btn_prev.setEnabled(self.card_idx > 0)
+        self.btn_next.setEnabled(self.card_idx < len(cards) - 1)
+        can_play = bool(item.get("video_path") and not item.get("broken"))
+        self.btn_play.setEnabled(can_play)
+
+        self._last = None
+        if self._pixmap.isNull():
+            if item.get("broken"):
+                msg = "リンク切れ"
+            elif not item.get("image_path"):
+                msg = "画像なし"
+            else:
+                msg = "画像読み込みエラー"
+            self.img_label.setText(msg)
+        elif self.isVisible():
+            self._fit()
+
+    def _go(self, delta):
+        i = self.card_idx + delta
+        if 0 <= i < len(self.parent_win.cards):
+            self.card_idx = i
+            self.update_content()
+
+    def play_video(self):
+        cards = self.parent_win.cards
+        if 0 <= self.card_idx < len(cards):
+            path = cards[self.card_idx].item.get("video_path")
+            if path:
+                self.parent_win.play_default(path)
+
+    def _fit(self):
+        if self._pixmap.isNull():
+            return
+        sz = self.img_label.size()
+        target = (max(1, sz.width()), max(1, sz.height()))
+        if target == self._last:
+            return
+        self._last = target
+        dpr = self.devicePixelRatioF()
+        pm = self._pixmap.scaled(
+            int(target[0] * dpr),
+            int(target[1] * dpr),
+            Qt.KeepAspectRatio,
+            Qt.SmoothTransformation,
+        )
+        pm.setDevicePixelRatio(dpr)
+        self.img_label.setPixmap(pm)
+
+    def wheelEvent(self, event):
+        angle = event.angleDelta().y()
+        if angle == 0:
+            return
+        factor = 1.1 if angle > 0 else 0.9
+        curr_w, curr_h = self.width(), self.height()
+        min_w, min_h = self._min_size()
+        parent_rect = self.parent_win.rect()
+        max_w = max(min_w, parent_rect.width() - 50)
+        max_h = max(min_h, parent_rect.height() - 50)
+
+        f = min(factor, max_w / curr_w, max_h / curr_h)
+        f = max(f, min_w / curr_w, min_h / curr_h)
+        if abs(f - 1.0) < 1e-4:
+            return
+        new_w, new_h = round(curr_w * f), round(curr_h * f)
+        c = self.geometry().center()
+        # 親ウィンドウの領域外へはみ出さないよう位置をクランプ
+        new_x = max(0, min(c.x() - new_w // 2, parent_rect.width() - new_w))
+        new_y = max(0, min(c.y() - new_h // 2, parent_rect.height() - new_h))
+        self.setGeometry(new_x, new_y, new_w, new_h)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor("#000000"))
+        b = self.BORDER
+        pen = QPen(QColor(self.BORDER_COLOR))
+        pen.setWidth(b)
+        p.setPen(pen)
+        p.drawRect(QRect(b // 2, b // 2, self.width() - b, self.height() - b))
+        p.end()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.setFocus()
+        self._timer.start()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._timer.start()
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key == Qt.Key_Escape:
+            self.close()
+        elif key in (Qt.Key_Left, Qt.Key_Up):
+            self._go(-1)
+        elif key in (Qt.Key_Right, Qt.Key_Down):
+            self._go(1)
+        else:
+            super().keyPressEvent(event)
+
+
+class VideoCardWidget(QWidget):
+    play_clicked = Signal(str)
+    thumb_clicked = Signal(int)
+    context_requested = Signal(object, QPoint)
+
+    def __init__(self, item, card_w, dpr, index):
+        super().__init__()
+        self.setObjectName("card")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.index = index
+        tip = html.escape(item["title"])
+        broken = item.get("broken")
+        if broken:
+            self.setProperty("broken", True)
+            tip += f"<br>⚠ {html.escape(broken)}"
+        if item.get("link"):
+            prefix = "保存されているリンク先: " if broken else "→ "
+            tip += f"<br>🔗 {prefix}{html.escape(item['link'])}"
+        self._tip = f"<p>{tip}</p>"
+        self.setToolTip(self._tip)
+        self.item = item
+        self.raw_pixmap = None
+        self.thumb_req_w = 0
+        self._elide_key = None
+        self._dpr = dpr
+        self._card_w = 0
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(4)
+        lay.setSizeConstraint(QVBoxLayout.SetFixedSize)
+
+        self.model_no, title_text = split_title(item["title"])
+
+        lbl = QLabel(self.model_no)
+        lbl.setObjectName("model")
+        lbl.setAlignment(Qt.AlignCenter)
+        lbl.setFixedHeight(18)
+        lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        lbl.setAttribute(Qt.WA_TransparentForMouseEvents)
+        lay.addWidget(lbl)
+
+        self._title_text = title_text
+        self.title_lbl = QLabel()
+        self.title_lbl.setObjectName("title")
+        self.title_lbl.setAlignment(Qt.AlignCenter)
+        self.title_lbl.setWordWrap(True)
+        self.title_lbl.setFixedHeight(TITLE_H)
+        self.title_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.title_lbl.setAttribute(Qt.WA_TransparentForMouseEvents)
+        lay.addWidget(self.title_lbl)
+
+        if broken:
+            self.thumb = ClickableLabel("⚠\n" + item["broken_label"])
+            self.thumb.setObjectName("thumb_broken")
+            self.thumb.setWordWrap(True)
+        else:
+            msg = "読込中..." if item["image_path"] else "画像なし"
+            self.thumb = ClickableLabel(msg)
+            self.thumb.setObjectName("thumb")
+        self.thumb.setAlignment(Qt.AlignCenter)
+        self.thumb.setToolTip(self._tip)
+        self.thumb.clicked.connect(self._on_thumb_click)
+        lay.addWidget(self.thumb)
+
+        self.btn_play = QPushButton("再生")
+        self.btn_play.setObjectName("play")
+        self.btn_play.setToolTip(self._tip)
+        if broken:
+            self.btn_play.setText("リンク切れ")
+            self.btn_play.setEnabled(False)
+        else:
+            self.btn_play.setCursor(Qt.PointingHandCursor)
+            self.btn_play.clicked.connect(self._on_play)
+        lay.addWidget(self.btn_play)
+
+        self.apply_size(card_w)
+
+    def apply_size(self, card_w):
+        if card_w == self._card_w:
+            return
+        self._card_w = card_w
+        self.setFixedWidth(card_w)
+        w = card_w - 12
+        h = int(w * 0.66)
+        self.thumb.setFixedSize(w, h)
+        self._elide_title()
+        self._show_raw()
+
+    def _show_raw(self):
+        if self.raw_pixmap is None:
+            return
+        d = self._dpr
+        pm = self.raw_pixmap.scaled(
+            int(self.thumb.width() * d),
+            int(self.thumb.height() * d),
+            Qt.KeepAspectRatio,
+            Qt.SmoothTransformation,
+        )
+        pm.setDevicePixelRatio(d)
+        self.thumb.setPixmap(pm)
+
+    def _elide_title(self):
+        """タイトルを3行に収まるよう省略する。
+
+        修正前: boundingRect (TextWordWrap) での二分探索を毎回行い、
+        1カードあたり約8回呼んでいた。さらに __init__ (apply_size経由)
+        と showEvent で同じ幅の計算を2回繰り返していた。
+        修正後: (1) 同じ (幅, テキスト) ならキャッシュして即 return
+        (旧版は __init__ と showEvent で同じ計算を2回していた)、
+        (2) 計測回数そのものを減らす。horizontalAdvance も
+        boundingRect も1回あたり約50µsかかるため、二分探索で何回も
+        呼ぶのは逆効果。全文の advance を1回だけ測って行数を見積もり、
+        収まる文字数を直接計算してから boundingRect で検証する。
+        注意: 行高は文字種で変わる (日本語混じりの行18px、英語だけの
+        行17px)。3行が TITLE_H=52px に収まるかは advance だけでは
+        決まらないので、必ず boundingRect で検証し、はみ出したら
+        収まる行数まで切り直す。最終的には少しずつ削る安全策もあり、
+        はみ出しは起きない。
+        """
+        text = self._title_text
+        w = self.thumb.width()
+        if w <= 0:
+            return
+        key = (w, text)
+        if self._elide_key == key:
+            return
+        fm = self.title_lbl.fontMetrics()
+        line_h = fm.boundingRect(QRect(0, 0, w, 0x7FFFFF), Qt.TextWordWrap, "あ").height()
+        max_h = min(line_h * TITLE_LINES, TITLE_H)
+
+        def height(t):
+            return fm.boundingRect(
+                QRect(0, 0, w, 0x7FFFFF), Qt.TextWordWrap, t
+            ).height()
+
+        # 全文の advance を1回だけ測る。2行分までなら行高によらず収まる。
+        total_adv = fm.horizontalAdvance(text)
+        if total_adv <= w * 2.0:
+            self.title_lbl.setText(text)
+            self._elide_key = key
+            return
+
+        def estimate(lines):
+            """全文の行数から、指定行数に収まる文字数を比例で見積もる。"""
+            lines_needed = total_adv / w
+            n = int(len(text) * (lines / lines_needed) * 0.97)
+            n = max(1, min(len(text) - 1, n))
+            return text[:n].rstrip() + "…"
+
+        # 見積もりで近づけてから、boundingRect で測りながら微調整する。
+        # 見積もりは単語境界の無駄を読み切れないので、はみ出せば6文字ずつ
+        # 削り、収まれば3〜6文字ずつ伸ばして旧版とほぼ同じ長さに戻す。
+        cand = estimate(TITLE_LINES)
+        for _ in range(4):
+            if height(cand) <= max_h:
+                break
+            cand = cand[:-7].rstrip() + "…" if len(cand) > 7 else "…"
+        else:
+            # 4回削っても収まらない場合の安全策 (通常は到達しない)。
+            for _ in range(15):
+                if height(cand) <= max_h or len(cand) <= 1:
+                    break
+                cand = cand[:-3].rstrip() + "…" if len(cand) > 3 else "…"
+        if height(cand) <= max_h:
+            # 見積もりが控えめだった分を取り戻す (最大2回)。
+            base_len = len(cand[:-1]) if cand.endswith("…") else len(cand)
+            for step in (6, 3):
+                if base_len + step >= len(text):
+                    break
+                longer = text[: base_len + step].rstrip() + "…"
+                if height(longer) <= max_h:
+                    cand, base_len = longer, base_len + step
+                else:
+                    break
+        self.title_lbl.setText(cand)
+        self._elide_key = key
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._elide_title()
+
+    def set_image(self, pixmap):
+        old = self.raw_pixmap
+        if (
+            old is not None
+            and pixmap.width() * pixmap.height() < old.width() * old.height()
+        ):
+            return
+        self.raw_pixmap = pixmap
+        self._show_raw()
+        self.thumb.setCursor(Qt.PointingHandCursor)
+
+    def set_image_error(self):
+        if self.raw_pixmap is None:
+            self.thumb.setText("画像エラー")
+
+    def contextMenuEvent(self, event):
+        self.context_requested.emit(self, event.globalPos())
+
+    def _on_thumb_click(self):
+        if self.item.get("image_path") and not self.item.get("broken"):
+            self.thumb_clicked.emit(self.index)
+
+    def _on_play(self):
+        self.btn_play.setEnabled(False)
+        self.btn_play.setText("起動中...")
+        self.play_clicked.emit(self.item["video_path"])
+        if not hasattr(self, "_play_timer"):
+            self._play_timer = QTimer(self)
+            self._play_timer.setSingleShot(True)
+            self._play_timer.timeout.connect(self._reset_play)
+        self._play_timer.start(1500)
+
+    def _reset_play(self):
+        try:
+            self.btn_play.setEnabled(True)
+            self.btn_play.setText("再生")
+        except RuntimeError:
+            pass
+
+
+class MiniBrowserApp(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Silkey")
+        self.setWindowIcon(QIcon(resource_path("Silkey.ico")))
+
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            screen_geom = screen.availableGeometry()
+            self.max_w, self.max_h = screen_geom.width(), screen_geom.height()
+        else:
+            self.max_w, self.max_h = 1280, 800
+        self.min_w, self.min_h = self.max_w // 2, self.max_h // 2
+        self.setMinimumSize(self.min_w, self.min_h)
+        # アプリ名を固定しておく (空のときだけだと、実行方法で
+        # QSettings のファイル名が Silkey_optimized_v3.py.conf 等に変わるため)。
+        QCoreApplication.setOrganizationName("Silkey")
+        QCoreApplication.setApplicationName("Silkey")
+        self._settings = QSettings()
+        _geo = self._settings.value("geometry")
+        if _geo:
+            self.restoreGeometry(_geo)
+        else:
+            self.resize(int(self.max_w * 0.75), int(self.max_h * 0.75))
+
+        self.setStyleSheet(STYLE)
+
+        _last = self._settings.value("last_dir")
+        self.parent_dir = (
+            _last if _last and os.path.isdir(_last) else os.getcwd()
+        )
+        self.items = []
+        self.cards = []
+        self.render_index = 0
+        self.saved_tree_width = 190
+        self._popup = None
+
+        style = self.style()
+        self.icon_closed = style.standardIcon(QStyle.SP_DirClosedIcon)
+        self.icon_open = style.standardIcon(QStyle.SP_DirOpenIcon)
+
+        self.signals = WorkerSignals()
+        self.signals.chunk.connect(self._on_chunk)
+        self.signals.scanned.connect(self._on_scanned)
+        self.signals.thumb.connect(self._on_thumb)
+        self.thumb_pool = QThreadPool(self)
+        self.thumb_pool.setMaxThreadCount(min(8, os.cpu_count() or 4))
+
+        self._resize_timer = QTimer(self, singleShot=True, interval=80)
+        self._resize_timer.timeout.connect(self.perform_delayed_resize)
+        self._batch_timer = QTimer(self, singleShot=True, interval=0)
+        self._batch_timer.timeout.connect(self.render_next_batch)
+        self._scroll_timer = QTimer(self, singleShot=True, interval=30)
+        self._scroll_timer.timeout.connect(self._request_visible)
+        # v3.1: 再読み込み時の表示位置の復元用。形式は
+        # (世代, アンカーの識別子, アンカーの番号, 行内でのずれpx)。
+        self._scroll_anchor = None
+        # v3.1: スキャン完了済みの世代。アンカーの項目が消えた場合の
+        # 代替位置への復元は、スキャン完了後だけ行う。
+        self._scan_done_gen = -1
+
+        self._build_gui()
+        _split = self._settings.value("splitter")
+        if _split:
+            self.splitter.restoreState(_split)
+        QTimer.singleShot(0, self.load_items)
+
+    def _build_gui(self):
+        central = QWidget()
+        central.setObjectName("central")
+        self.setCentralWidget(central)
+        main = QVBoxLayout(central)
+        main.setContentsMargins(0, 0, 0, 0)
+        main.setSpacing(0)
+
+        top = QWidget()
+        top.setObjectName("topbar")
+        top.setFixedHeight(45)
+        bar = QHBoxLayout(top)
+        bar.setContentsMargins(10, 4, 10, 4)
+
+        self.btn_toggle_tree = QPushButton(" ◀ フォルダ非表示")
+        self.btn_toggle_tree.setObjectName("toggle")
+        self.btn_toggle_tree.setIcon(self.icon_open)
+        self.btn_toggle_tree.setIconSize(QSize(18, 18))
+        self.btn_toggle_tree.setCursor(Qt.PointingHandCursor)
+        self.btn_toggle_tree.clicked.connect(self.toggle_tree)
+        bar.addWidget(self.btn_toggle_tree)
+        bar.addSpacing(6)
+
+        self.btn_reload = QPushButton()
+        self.btn_reload.setObjectName("reload")
+        self.btn_reload.setIcon(make_reload_icon(18, self.devicePixelRatioF()))
+        self.btn_reload.setIconSize(QSize(18, 18))
+        self.btn_reload.setToolTip("同じフォルダとフォルダツリーを再読み込み")
+        self.btn_reload.setCursor(Qt.PointingHandCursor)
+        self.btn_reload.clicked.connect(self.on_reload_clicked)
+        bar.addWidget(self.btn_reload)
+        bar.addSpacing(10)
+
+        tag = QLabel("選択パス:")
+        tag.setObjectName("tag")
+        bar.addWidget(tag)
+        self.lbl_path = ElidedLabel(self.parent_dir)
+        self.lbl_path.setObjectName("path")
+        bar.addWidget(self.lbl_path, 1)
+
+        self.lbl_status = QLabel("")
+        self.lbl_status.setObjectName("status")
+        bar.addWidget(self.lbl_status)
+        bar.addSpacing(10)
+
+        btn_exit = QPushButton("終了")
+        btn_exit.setObjectName("exit")
+        btn_exit.setCursor(Qt.PointingHandCursor)
+        btn_exit.clicked.connect(self.close)
+        bar.addWidget(btn_exit)
+        main.addWidget(top)
+
+        self.splitter = QSplitter(Qt.Horizontal)
+        self.file_model = self._create_file_model()
+
+        self.tree_view = QTreeView()
+        self.tree_view.setModel(self.file_model)
+        self._configure_tree_view()
+        self.tree_view.clicked.connect(self.on_tree_item_clicked)
+        self.splitter.addWidget(self.tree_view)
+
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setWidgetResizable(True)
+        sb = self.scroll_area.verticalScrollBar()
+        sb.valueChanged.connect(lambda *_: self._scroll_timer.start())
+        self._reset_grid()
+        self.splitter.addWidget(self.scroll_area)
+
+        self.splitter.setSizes([190, 1160])
+        self.splitter.splitterMoved.connect(self._on_splitter_moved)
+        main.addWidget(self.splitter)
+
+    def _reset_grid(self):
+        self.grid_container = QWidget()
+        self.grid_container.setObjectName("grid")
+        self.grid_layout = QGridLayout(self.grid_container)
+        self.grid_layout.setSpacing(GRID_SPACING)
+        self.grid_layout.setContentsMargins(
+            GRID_MARGIN, GRID_MARGIN, GRID_MARGIN, GRID_MARGIN
+        )
+        self.grid_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.lbl_empty = QLabel("読み込み中…")
+        self.lbl_empty.setObjectName("empty")
+        self.grid_layout.addWidget(self.lbl_empty, 0, 0, 1, COLUMNS)
+        self.scroll_area.setWidget(self.grid_container)
+
+    def _set_tree_toggle_ui(self, shown):
+        self.btn_toggle_tree.setIcon(
+            self.icon_open if shown else self.icon_closed
+        )
+        self.btn_toggle_tree.setText(
+            " ◀ フォルダ非表示" if shown else " ▶ フォルダ表示"
+        )
+
+    def toggle_tree(self):
+        left, right = self.splitter.sizes()
+        shown = left > 20
+        if shown:
+            self.saved_tree_width = left
+            self.splitter.setSizes([0, left + right])
+        else:
+            w = max(150, self.saved_tree_width)
+            self.splitter.setSizes([w, max(100, right - w)])
+        self._set_tree_toggle_ui(not shown)
+        self.schedule_resize()
+
+    def _on_splitter_moved(self, *_):
+        left = self.splitter.sizes()[0]
+        if left > 20:
+            self.saved_tree_width = left
+        self._set_tree_toggle_ui(left > 20)
+        self.schedule_resize()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.schedule_resize()
+
+    def schedule_resize(self):
+        self._resize_timer.start()
+
+    def _card_width(self):
+        w = self.scroll_area.viewport().width()
+        return max(MIN_CARD_W, (w - 50) // COLUMNS) if w > 100 else 200
+
+    def perform_delayed_resize(self):
+        if self.scroll_area.viewport().width() <= 100:
+            return
+        card_w = self._card_width()
+        self.grid_container.setUpdatesEnabled(False)
+        for card in self.cards:
+            card.apply_size(card_w)
+        self.grid_container.setUpdatesEnabled(True)
+        self._request_visible()
+
+    def _create_file_model(self):
+        model = QFileSystemModel()
+        model.setFilter(QDir.AllDirs | QDir.NoDotAndDotDot)
+        model.setOption(QFileSystemModel.DontWatchForChanges, True)
+        model.setOption(QFileSystemModel.DontUseCustomDirectoryIcons, True)
+        model.setRootPath("")
+        return model
+
+    def _configure_tree_view(self):
+        for i in range(1, self.file_model.columnCount()):
+            self.tree_view.setColumnHidden(i, True)
+        self.tree_view.setIndentation(12)
+        self.tree_view.setUniformRowHeights(True)
+        idx = self.file_model.index(self.parent_dir)
+        if idx.isValid():
+            self.tree_view.setCurrentIndex(idx)
+            self.tree_view.scrollTo(idx)
+
+    def reload_tree(self):
+        old_model = self.file_model
+        self.file_model = self._create_file_model()
+        self.tree_view.setModel(self.file_model)
+        self._configure_tree_view()
+        old_model.deleteLater()
+
+    @staticmethod
+    def _anchor_key(item):
+        # 項目の識別子。壊れたリンクは video_path がないので lnk_path、
+        # それもなければタイトルで代用する。
+        return item.get("video_path") or item.get("lnk_path") or item.get("title")
+
+    def _capture_scroll_anchor(self):
+        """再読み込み前の表示位置を覚える。
+
+        一番上に見えている行の先頭カードを識別子で覚え、行内での
+        ピクセルずれも一緒に残す。フォルダの増減で並びがずれても、
+        同じカードの位置に戻れる。カードがなければ None。
+        """
+        if not self.cards:
+            return None
+        row_h = self._row_height()
+        if row_h <= 0:
+            return None
+        sb = self.scroll_area.verticalScrollBar()
+        top = sb.value()
+        row = max(0, (top - GRID_MARGIN) // row_h)
+        idx = min(row * COLUMNS, len(self.cards) - 1)
+        dy = top - (GRID_MARGIN + row * row_h)
+        return (self._anchor_key(self.cards[idx].item), idx, dy)
+
+    def _restore_scroll_anchor(self):
+        """描画済みの範囲にアンカーが現れたら、スクロール位置を戻す。
+
+        再読み込みではグリッドを作り直すためスクロールバーが0に戻る。
+        アンカーのカードが描画された時点で、その行の位置まで戻す。
+        描画は上から順に進むので、アンカーより上の行はもう動かない
+        (カードの高さは幅で決まり、サムネイル読み込みでは変わらない)。
+        途中で描画が増えて最大値が伸び、求める位置に届かないうちは
+        保留して次のバッチでやり直す。アンカーの項目が消えていた
+        場合は、スキャン完了後に同じ番号の位置に戻す。
+        """
+        anchor = self._scroll_anchor
+        if anchor is None or not self.cards:
+            return
+        gen, key, idx, dy = anchor
+        if gen != self.signals.gen:
+            self._scroll_anchor = None
+            return
+        if not self.items:
+            return
+        row_h = self._row_height()
+        if row_h <= 0:
+            return
+        target_idx = None
+        for i, item in enumerate(self.items):
+            if self._anchor_key(item) == key:
+                target_idx = i
+                break
+        scan_done = gen == self._scan_done_gen
+        all_rendered = self.render_index >= len(self.items)
+        if target_idx is None:
+            # まだスキャン中なら後のチャンクで現れるかもしれないので待つ。
+            if not scan_done or not all_rendered:
+                return
+            target_idx = min(idx, len(self.items) - 1)
+        if target_idx >= self.render_index:
+            # アンカーのカードがまだ描画されていないので待つ。
+            return
+        row = target_idx // COLUMNS
+        sb = self.scroll_area.verticalScrollBar()
+        value = GRID_MARGIN + row * row_h + dy
+        sb.setValue(max(0, min(value, sb.maximum())))
+        # 求める位置に届いた、またはこれ以上伸びない (スキャン完了かつ
+        # 全描画済み) なら完了。途中で最大値に引っかかっただけなら保留。
+        if value <= sb.maximum() or (scan_done and all_rendered):
+            self._scroll_anchor = None
+
+    def on_reload_clicked(self):
+        anchor = self._capture_scroll_anchor()
+        self.reload_tree()
+        self.load_items()
+        if anchor is not None:
+            key, idx, dy = anchor
+            self._scroll_anchor = (self.signals.gen, key, idx, dy)
+        else:
+            self._scroll_anchor = None
+
+    def on_tree_item_clicked(self, index):
+        path = self.file_model.filePath(index)
+        if path:
+            self.parent_dir = path
+            self.lbl_path.set_full_text(path)
+            self.load_items()
+
+    def load_items(self):
+        self.signals.gen += 1
+        self._batch_timer.stop()
+        self.thumb_pool.clear()
+        popup, self._popup = self._popup, None
+        if popup is not None:
+            popup.close()
+        self.items = []
+        self.cards = []
+        self.render_index = 0
+        self.lbl_status.setText("読み込み中…")
+        self._reset_grid()
+        task = ScanTask(self.signals, self.signals.gen, self.parent_dir)
+        QThreadPool.globalInstance().start(task)
+
+    def _on_chunk(self, gen, items):
+        if gen != self.signals.gen:
+            return
+        if not self.items:
+            self.grid_layout.removeWidget(self.lbl_empty)
+            self.lbl_empty.deleteLater()
+        self.items.extend(items)
+        self.lbl_status.setText(f"読み込み中… {len(self.items)}件")
+        if not self._batch_timer.isActive():
+            self._batch_timer.start()
+
+    def _on_scanned(self, gen, failed, skipped):
+        if gen != self.signals.gen:
+            return
+        self._scan_done_gen = gen
+        nb = sum(1 for i in self.items if i.get("broken"))
+        status = f"{len(self.items) - nb}件"
+        if nb:
+            status += f"  ⚠ 追えないリンク {nb}"
+        if failed:
+            status += f"  ⚠ 読取失敗 {len(failed)}"
+        if skipped:
+            status += f"  動画なし {len(skipped)}"
+        self.lbl_status.setText(status)
+        if not self.items:
+            self.lbl_empty.setText("動画が見つかりません")
+        # 描画がスキャンより先に終わっていた場合の、復元の最後の機会。
+        self._restore_scroll_anchor()
+
+    def render_next_batch(self):
+        card_w = self._card_width()
+        dpr = self.devicePixelRatioF()
+        start = self.render_index
+        end = min(start + BATCH_SIZE, len(self.items))
+
+        self.grid_container.setUpdatesEnabled(False)
+        for i in range(start, end):
+            card = VideoCardWidget(self.items[i], card_w, dpr, i)
+            card.play_clicked.connect(self.play_default)
+            card.thumb_clicked.connect(self.show_image_popup)
+            card.context_requested.connect(self.show_card_menu)
+            self.cards.append(card)
+            self.grid_layout.addWidget(card, *divmod(i, COLUMNS))
+        self.grid_container.setUpdatesEnabled(True)
+
+        self.render_index = end
+        self._request_visible()
+        self._restore_scroll_anchor()
+        if end < len(self.items):
+            self._batch_timer.start()
+
+    def _row_height(self):
+        card = self.cards[0]
+        h = card.height() or card.sizeHint().height()
+        if h <= 0:
+            h = int((self._card_width() - 12) * 0.66) + 18 + TITLE_H + 30 + 20
+        return h + GRID_SPACING
+
+    def _request_visible(self):
+        if not self.cards:
+            return
+        dpr = self.devicePixelRatioF()
+        top = self.scroll_area.verticalScrollBar().value()
+        vh = self.scroll_area.viewport().height()
+        row_h = self._row_height()
+
+        def row(y):
+            return max(0, (y - GRID_MARGIN) // row_h)
+
+        vis_first, vis_last = row(top), row(top + vh)
+        lo, hi = row(top - vh), row(top + 2 * vh)
+        gen = self.signals.gen
+        for i in range(lo * COLUMNS, min((hi + 1) * COLUMNS, len(self.cards))):
+            card = self.cards[i]
+            path = card.item["image_path"]
+            if not path:
+                continue
+            w = int(card.thumb.width() * dpr)
+            if card.thumb_req_w and w <= card.thumb_req_w * 1.15:
+                continue
+            card.thumb_req_w = w
+            h = int(card.thumb.height() * dpr)
+            task = ThumbTask(self.signals, gen, i, path, w, h, dpr)
+            prio = 1 if vis_first <= i // COLUMNS <= vis_last else 0
+            self.thumb_pool.start(task, prio)
+
+    def _on_thumb(self, gen, idx, image):
+        if gen != self.signals.gen or idx >= len(self.cards):
+            return
+        if image.isNull():
+            # 修正前: thumb_req_w が要求済みのまま残り、スクロールで戻って
+            # も再要求されず「画像エラー」のままになっていた。
+            self.cards[idx].thumb_req_w = 0
+            self.cards[idx].set_image_error()
+        else:
+            self.cards[idx].set_image(QPixmap.fromImage(image))
+
+    def show_image_popup(self, card_idx):
+        if self._popup is not None:
+            self._popup.card_idx = card_idx
+            self._popup.update_content()
+            self._popup.raise_()
+            return
+        popup = ImagePopup(card_idx, self)
+        popup.destroyed.connect(lambda *_: self._on_popup_destroyed(popup))
+        self._popup = popup
+        popup.show()
+
+    def _on_popup_destroyed(self, popup):
+        if self._popup is popup:
+            self._popup = None
+
+    def show_card_menu(self, card, pos):
+        menu = QMenu(self)
+        clip = QApplication.clipboard()
+        entries = [("品番をコピー", lambda: clip.setText(card.model_no))]
+        if card.item.get("broken"):
+            if card.item.get("lnk_path"):
+                entries.append((
+                    "エクスプローラーで開く",
+                    lambda: self.open_link(card.item["lnk_path"]),
+                ))
+            if card.item.get("link"):
+                entries.append((
+                    "保存されているリンク先をコピー",
+                    lambda: clip.setText(card.item["link"]),
+                ))
+        else:
+            folder = os.path.dirname(card.item["video_path"])
+            entries += [
+                ("パスをコピー", lambda: self.copy_path(folder)),
+                ("フォルダをエクスプローラーで開く", lambda: self.open_folder(folder)),
+            ]
+        for text, fn in entries:
+            menu.addAction(text).triggered.connect(fn)
+        menu.exec(pos)
+        menu.deleteLater()
+
+    def open_link(self, lnk_path):
+        try:
+            if ON_WINDOWS:
+                os.startfile(lnk_path)
+            elif _is_wsl():
+                subprocess.Popen(["explorer.exe", to_win_path(lnk_path)])
+            else:
+                subprocess.Popen(["xdg-open", lnk_path])
+        except Exception as e:
+            QMessageBox.critical(
+                self, "エラー", f"ショートカットを開けませんでした:\n{e}"
+            )
+
+    def copy_path(self, folder):
+        try:
+            text = to_win_path(folder)
+        except Exception:
+            text = folder
+        QApplication.clipboard().setText(text)
+
+    def open_folder(self, folder):
+        try:
+            if ON_WINDOWS:
+                os.startfile(folder)
+            elif _is_wsl():
+                subprocess.Popen(["explorer.exe", to_win_path(folder)])
+            else:
+                subprocess.Popen(["xdg-open", folder])
+        except Exception as e:
+            QMessageBox.critical(
+                self, "エラー", f"フォルダを開けませんでした:\n{e}"
+            )
+
+    def _focus_vlc(self, proc, tries=40):
+        try:
+            wins = vlc_windows()
+            own = [h for h, p in wins if p == proc.pid]
+            # 修正前: proc.poll() is not None (=プロセス終了済み) のときに
+            # 別プロセスの VLC ウィンドウを前面化していた。自分のプロセスの
+            # ウィンドウだけを対象にし、まだ起動中 (poll() is None) の場合に
+            # リトライする。終了していたらリトライしない。
+            hwnd = own[0] if own else None
+            if hwnd:
+                bring_to_front(hwnd)
+                return
+        except Exception:
+            return
+        if tries > 0 and proc.poll() is None:
+            QTimer.singleShot(100, lambda: self._focus_vlc(proc, tries - 1))
+
+    def play_default(self, video_path):
+        try:
+            if ON_WINDOWS:
+                path = os.path.abspath(video_path)
+                vlc = find_vlc()
+                if not vlc:
+                    os.startfile(path)
+                    return
+                allow_foreground()
+                proc = subprocess.Popen([vlc, path])
+                self._focus_vlc(proc)
+                return
+            if _is_wsl():
+                win_path = to_win_path(video_path)
+                vlc = find_vlc()
+                if vlc:
+                    subprocess.Popen([vlc, win_path])
+                else:
+                    subprocess.Popen(["explorer.exe", win_path])
+            else:
+                path = os.path.abspath(video_path)
+                vlc = find_vlc()
+                if vlc:
+                    subprocess.Popen([vlc, path])
+                else:
+                    subprocess.Popen(["xdg-open", path])
+        except Exception as e:
+            QMessageBox.critical(
+                self, "エラー", f"動画の起動に失敗しました:\n{e}"
+            )
+
+    def closeEvent(self, event):
+        self._settings.setValue("last_dir", self.parent_dir)
+        self._settings.setValue("geometry", self.saveGeometry())
+        self._settings.setValue("splitter", self.splitter.saveState())
+        if self._popup is not None:
+            self._popup.close()
+        self.signals.gen += 1
+        self.thumb_pool.clear()
+        self.thumb_pool.waitForDone(1000)
+        QThreadPool.globalInstance().waitForDone(1000)
+        super().closeEvent(event)
+
+
+if __name__ == "__main__":
+    if ON_WINDOWS:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "Silkey.VideoViewer"
+        )
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    window = MiniBrowserApp()
+    window.show()
+    sys.exit(app.exec())

@@ -1,0 +1,7 @@
+# Python
+__pycache__/
+*.pyc
+
+# PyInstaller の生成物 (ビルドするとできるもの)
+build/
+dist/
