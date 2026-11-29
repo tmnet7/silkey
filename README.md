@@ -9,7 +9,7 @@ Windows用。VLCは別途インストールしてください。無料・無保�
 
 ## ダウンロード
 
-[Releases](../../releases) から `Silkey-v3.4.zip` をダウンロードしてください。
+[Releases](../../releases) から `Silkey-v3.5.zip` をダウンロードしてください。
 ZIPを展開し、中の `Silkey.exe` をダブルクリックすれば起動します。
 exe だけコピーしても動きません。フォルダごと置いてください。
 
@@ -33,6 +33,7 @@ exe だけコピーしても動きません。フォルダごと置いてくだ�
 
 Python 3.12 と PySide6 が必要です。`python Silkey.py` で起動します。
 exe のビルドは `py -m PyInstaller Silkey.spec` で行います。
+拡大表示をよりシャープにするには Pillow も入れてください (`pip install Pillow`)。なくても動きます。
 
 ## 対応する動画・画像
 

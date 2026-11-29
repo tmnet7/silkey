@@ -27,6 +27,46 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 
+try:
+    from PIL import Image as _PILImage
+except ImportError:
+    # Pillow がない環境では Qt の縮小にフォールバックする。
+    _PILImage = None
+
+
+def _scale_pixmap(pixmap, w, h):
+    """表示サイズへの縮小。Pillow があれば LANCZOS、なければ Qt の縮小。
+    Qt の縮小だけだと文字のエッジが少しにじむため、Pillow が
+    あるときはそちらを優先する。失敗したら Qt にフォールバックする。"""
+    if _PILImage is not None:
+        try:
+            img = pixmap.toImage().convertToFormat(QImage.Format_RGB888)
+            pil = _PILImage.frombytes(
+                "RGB",
+                (img.width(), img.height()),
+                img.bits().tobytes(),
+                "raw",
+                "RGB",
+                img.bytesPerLine(),
+            )
+            scale = min(w / img.width(), h / img.height())
+            nw = max(1, round(img.width() * scale))
+            nh = max(1, round(img.height() * scale))
+            resized = pil.resize((nw, nh), _PILImage.LANCZOS)
+            out = QImage(
+                resized.tobytes(),
+                resized.width,
+                resized.height,
+                resized.width * 3,
+                QImage.Format_RGB888,
+            ).copy()
+            return QPixmap.fromImage(out)
+        except Exception:
+            # 変換に失敗したら Qt の縮小にフォールバックする。
+            # 拡大表示が開けなくなるより、少し柔らかい絵のほうがまし。
+            return pixmap.scaled(w, h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    return pixmap.scaled(w, h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+
 from PySide6.QtCore import (
     QCoreApplication, QDir, QObject, QPoint, QPointF, QRect, QRectF,
     QRunnable, QSettings, QSize, Qt, QThreadPool, QTimer, Signal,
@@ -820,20 +860,19 @@ class ImagePopup(QWidget):
         return self.DEFAULT_THUMB
 
     def _load_source(self, path):
-        """拡大表示用の画像を読む。親ウィンドウより大きい場合は読み込み時に縮小する。"""
+        """拡大表示用の画像を読む。フル解像度で読み、_fit で一度だけ
+        縮小する。二度がけ (読み込み時に縮小 + 表示時に縮小) は
+        文字がにじむためやらない。4096px を超える巨大な画像だけ、
+        読み込み時に 4096px までに抑える。"""
         if not path:
             return QPixmap()
         reader = QImageReader(path)
         reader.setAutoTransform(True)  # EXIF Orientation を自動適用
         size = reader.size()
         if size.isValid():
-            dpr = self.devicePixelRatioF()
-            limit = QSize(
-                int(self.parent_win.width() * dpr),
-                int(self.parent_win.height() * dpr),
-            )
-            if size.width() > limit.width() or size.height() > limit.height():
-                reader.setScaledSize(size.scaled(limit, Qt.KeepAspectRatio))
+            longest = max(size.width(), size.height())
+            if longest > 4096:
+                reader.setScaledSize(size.scaled(4096, 4096, Qt.KeepAspectRatio))
         img = reader.read()
         return QPixmap() if img.isNull() else QPixmap.fromImage(img)
 
@@ -887,11 +926,10 @@ class ImagePopup(QWidget):
             return
         self._last = target
         dpr = self.devicePixelRatioF()
-        pm = self._pixmap.scaled(
+        pm = _scale_pixmap(
+            self._pixmap,
             int(target[0] * dpr),
             int(target[1] * dpr),
-            Qt.KeepAspectRatio,
-            Qt.SmoothTransformation,
         )
         pm.setDevicePixelRatio(dpr)
         self.img_label.setPixmap(pm)
