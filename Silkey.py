@@ -1183,6 +1183,9 @@ class MiniBrowserApp(QMainWindow):
         # v3.1: 再読み込み時の表示位置の復元用。形式は
         # (世代, アンカーの識別子, アンカーの番号, 行内でのずれpx)。
         self._scroll_anchor = None
+        # v3.3: 復元の再試行で最後に見た最大値。レイアウトの確定待ちで
+        # 最大値が伸びている間だけ再試行するための目安。
+        self._scroll_anchor_last_max = -1
         # v3.1: スキャン完了済みの世代。アンカーの項目が消えた場合の
         # 代替位置への復元は、スキャン完了後だけ行う。
         self._scan_done_gen = -1
@@ -1387,6 +1390,9 @@ class MiniBrowserApp(QMainWindow):
         途中で描画が増えて最大値が伸び、求める位置に届かないうちは
         保留して次のバッチでやり直す。アンカーの項目が消えていた
         場合は、スキャン完了後に同じ番号の位置に戻す。
+        描画もスキャンも終わった後でも、レイアウトの確定が遅れて
+        最大値が小さく見えていることがある。その場合は最大値が
+        伸びる間だけやり直し、伸びなくなったら最大値で止める。
         """
         anchor = self._scroll_anchor
         if anchor is None or not self.cards:
@@ -1419,15 +1425,31 @@ class MiniBrowserApp(QMainWindow):
         sb = self.scroll_area.verticalScrollBar()
         value = GRID_MARGIN + row * row_h + dy
         sb.setValue(max(0, min(value, sb.maximum())))
-        # 求める位置に届いた、またはこれ以上伸びない (スキャン完了かつ
-        # 全描画済み) なら完了。途中で最大値に引っかかっただけなら保留。
-        if value <= sb.maximum() or (scan_done and all_rendered):
+        if value <= sb.maximum():
+            # 求める位置に届いたので完了。
+            self._scroll_anchor = None
+            return
+        if not (scan_done and all_rendered):
+            # まだ描画・スキャン途中なので保留し、次のバッチでやり直す。
+            return
+        # スキャンも描画も終わっているのに求める位置に届かない。
+        # バッチ描画ではレイアウトの確定が遅れ、スクロールバーの
+        # 最大値が小さく見えていることがある (一番下までスクロール
+        # していた場合に、手前の位置で止まってしまう原因)。
+        # 最大値が伸びている間は、イベントループが回ってレイアウトが
+        # 確定するのを待ってやり直す。最大値が変わらなくなったら
+        # 本当に届かない位置として最大値に止めて完了する。
+        if sb.maximum() > self._scroll_anchor_last_max:
+            self._scroll_anchor_last_max = sb.maximum()
+            QTimer.singleShot(0, self._restore_scroll_anchor)
+        else:
             self._scroll_anchor = None
 
     def on_reload_clicked(self):
         anchor = self._capture_scroll_anchor()
         self.reload_tree()
         self.load_items()
+        self._scroll_anchor_last_max = -1
         if anchor is not None:
             key, idx, dy = anchor
             self._scroll_anchor = (self.signals.gen, key, idx, dy)
