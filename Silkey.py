@@ -58,8 +58,9 @@ GRID_SPACING = 10
 GRID_MARGIN = 10
 SCAN_WORKERS = max(1, min(4, os.cpu_count() or 2))
 CHUNK_INTERVAL = 0.1
-TITLE_LINES = 3
-TITLE_H = 52
+# v3.2: カードのタイトル表示は3行 (品番ラベル1行 + このラベル2行)。
+# このラベルはタイトル1行 + 出演者1行で、高さは2行分 (18px x 2)。
+TITLE_H = 36
 WIN_MOUNT = "/mnt"  # [WSL・未使用] _wsl_candidates 専用
 
 if ON_WINDOWS:
@@ -120,21 +121,49 @@ QToolTip { background-color: #1E293B; color: #F8FAFC; border: 1px solid #334155;
 """
 
 _SPLIT_RE = re.compile(r"[\s\x80-\U0010FFFF]")
+# v3.2: 出演者はフォルダ名の末尾にある ( ) または （ ）で括られた部分。
+# 後ろからスキャンし、閉じ括弧の後に文字があれば出演者なしとする。
+# それより前の括弧はタイトルの一部として残る。中身が複数人の場合は
+# スペースや 、・などで区切られているが、そのまま1行で表示する。
+_PERF_RE = re.compile(r"[（(]([^）)]*)[）)]")
+
+
+def parse_folder_name(raw):
+    """フォルダ名を (品番, タイトル, 出演者) に分ける。
+
+    出演者は末尾の括弧で括られた部分 (全角・半角どちらも可)。
+    括弧の後に文字があれば出演者なしとし、括弧もタイトルの一部になる。
+    それより前の括弧はタイトルの一部として残る。括弧を除いた残りから、
+    先頭のASCIIトークンを品番、それ以外をタイトルとする
+    (従来の split_title と同じ決まり)。
+    """
+    t = raw.replace("\r", " ").replace("\n", " ").strip()
+    if not t:
+        return "（なし）", "（タイトルなし）", ""
+    matches = list(_PERF_RE.finditer(t))
+    if matches and matches[-1].end() == len(t):
+        last = matches[-1]
+        performers = last.group(1).strip()
+        rest = (t[: last.start()] + " " + t[last.end() :]).strip()
+    else:
+        performers = ""
+        rest = t
+    if not rest:
+        return "", "（タイトルなし）", performers
+    m = _SPLIT_RE.search(rest)
+    idx = m.start() if m else len(rest)
+    if idx == 0:
+        return "", rest, performers
+    model, title = rest[:idx].strip(), rest[idx:].strip()
+    if not model:
+        return "", rest, performers
+    return model, title or "（タイトルなし）", performers
 
 
 def split_title(raw):
     """先頭のASCIIトークンを品番、それ以外をタイトルとする。"""
-    t = raw.replace("\r", " ").replace("\n", " ").strip()
-    if not t:
-        return "（なし）", "（タイトルなし）"
-    m = _SPLIT_RE.search(t)
-    idx = m.start() if m else len(t)
-    if idx == 0:
-        return "", t
-    model, title = t[:idx].strip(), t[idx:].strip()
-    if not model:
-        return "", t
-    return model, title or "（タイトルなし）"
+    model, title, _ = parse_folder_name(raw)
+    return model, title
 
 
 def make_reload_icon(size=18, dpr=1.0, color="#F8FAFC"):
@@ -951,7 +980,9 @@ class VideoCardWidget(QWidget):
         lay.setSpacing(4)
         lay.setSizeConstraint(QVBoxLayout.SetFixedSize)
 
-        self.model_no, title_text = split_title(item["title"])
+        self.model_no, title_text, performers = parse_folder_name(
+            item["title"]
+        )
 
         lbl = QLabel(self.model_no)
         lbl.setObjectName("model")
@@ -962,10 +993,12 @@ class VideoCardWidget(QWidget):
         lay.addWidget(lbl)
 
         self._title_text = title_text
+        self._performers = performers
         self.title_lbl = QLabel()
         self.title_lbl.setObjectName("title")
         self.title_lbl.setAlignment(Qt.AlignCenter)
-        self.title_lbl.setWordWrap(True)
+        self.title_lbl.setWordWrap(False)
+        self.title_lbl.setTextFormat(Qt.RichText)
         self.title_lbl.setFixedHeight(TITLE_H)
         self.title_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.title_lbl.setAttribute(Qt.WA_TransparentForMouseEvents)
@@ -1022,79 +1055,31 @@ class VideoCardWidget(QWidget):
         self.thumb.setPixmap(pm)
 
     def _elide_title(self):
-        """タイトルを3行に収まるよう省略する。
+        """タイトルと出演者をそれぞれ1行に収まるよう省略する。
 
-        修正前: boundingRect (TextWordWrap) での二分探索を毎回行い、
-        1カードあたり約8回呼んでいた。さらに __init__ (apply_size経由)
-        と showEvent で同じ幅の計算を2回繰り返していた。
-        修正後: (1) 同じ (幅, テキスト) ならキャッシュして即 return
-        (旧版は __init__ と showEvent で同じ計算を2回していた)、
-        (2) 計測回数そのものを減らす。horizontalAdvance も
-        boundingRect も1回あたり約50µsかかるため、二分探索で何回も
-        呼ぶのは逆効果。全文の advance を1回だけ測って行数を見積もり、
-        収まる文字数を直接計算してから boundingRect で検証する。
-        注意: 行高は文字種で変わる (日本語混じりの行18px、英語だけの
-        行17px)。3行が TITLE_H=52px に収まるかは advance だけでは
-        決まらないので、必ず boundingRect で検証し、はみ出したら
-        収まる行数まで切り直す。最終的には少しずつ削る安全策もあり、
-        はみ出しは起きない。
+        v3.2: カードのタイトル表示は3行 (品番ラベル + タイトル + 出演者)。
+        タイトルは白色、出演者は黄色で、長い場合は各行を「…」で切る。
+        1行ごとの省略には QFontMetrics.elidedText を使う
+        (旧版の boundingRect による二分探索は不要になった)。
+        同じ (幅, タイトル, 出演者) ならキャッシュして即 return する。
         """
-        text = self._title_text
         w = self.thumb.width()
         if w <= 0:
             return
-        key = (w, text)
+        key = (w, self._title_text, self._performers)
         if self._elide_key == key:
             return
         fm = self.title_lbl.fontMetrics()
-        line_h = fm.boundingRect(QRect(0, 0, w, 0x7FFFFF), Qt.TextWordWrap, "あ").height()
-        max_h = min(line_h * TITLE_LINES, TITLE_H)
-
-        def height(t):
-            return fm.boundingRect(
-                QRect(0, 0, w, 0x7FFFFF), Qt.TextWordWrap, t
-            ).height()
-
-        # 全文の advance を1回だけ測る。2行分までなら行高によらず収まる。
-        total_adv = fm.horizontalAdvance(text)
-        if total_adv <= w * 2.0:
-            self.title_lbl.setText(text)
-            self._elide_key = key
-            return
-
-        def estimate(lines):
-            """全文の行数から、指定行数に収まる文字数を比例で見積もる。"""
-            lines_needed = total_adv / w
-            n = int(len(text) * (lines / lines_needed) * 0.97)
-            n = max(1, min(len(text) - 1, n))
-            return text[:n].rstrip() + "…"
-
-        # 見積もりで近づけてから、boundingRect で測りながら微調整する。
-        # 見積もりは単語境界の無駄を読み切れないので、はみ出せば6文字ずつ
-        # 削り、収まれば3〜6文字ずつ伸ばして旧版とほぼ同じ長さに戻す。
-        cand = estimate(TITLE_LINES)
-        for _ in range(4):
-            if height(cand) <= max_h:
-                break
-            cand = cand[:-7].rstrip() + "…" if len(cand) > 7 else "…"
+        title = fm.elidedText(self._title_text, Qt.ElideRight, w)
+        if self._performers:
+            perf = fm.elidedText(self._performers, Qt.ElideRight, w)
+            text = (
+                f"{html.escape(title)}<br>"
+                f'<span style="color:#FACC15">{html.escape(perf)}</span>'
+            )
         else:
-            # 4回削っても収まらない場合の安全策 (通常は到達しない)。
-            for _ in range(15):
-                if height(cand) <= max_h or len(cand) <= 1:
-                    break
-                cand = cand[:-3].rstrip() + "…" if len(cand) > 3 else "…"
-        if height(cand) <= max_h:
-            # 見積もりが控えめだった分を取り戻す (最大2回)。
-            base_len = len(cand[:-1]) if cand.endswith("…") else len(cand)
-            for step in (6, 3):
-                if base_len + step >= len(text):
-                    break
-                longer = text[: base_len + step].rstrip() + "…"
-                if height(longer) <= max_h:
-                    cand, base_len = longer, base_len + step
-                else:
-                    break
-        self.title_lbl.setText(cand)
+            text = html.escape(title)
+        self.title_lbl.setText(text)
         self._elide_key = key
 
     def showEvent(self, event):
