@@ -23,6 +23,7 @@ import math
 import re
 import subprocess
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 
@@ -1173,6 +1174,13 @@ class MiniBrowserApp(QMainWindow):
         self.signals.thumb.connect(self._on_thumb)
         self.thumb_pool = QThreadPool(self)
         self.thumb_pool.setMaxThreadCount(min(8, os.cpu_count() or 4))
+        # v3.4: デコード済みサムネイルのセッション内キャッシュ。
+        # 再読み込みやスクロール戻りで同じ画像を再デコードしないための
+        # もの。キーは (画像パス, ファイルサイズ, 更新時刻, 要求幅)。
+        # 画像が差し替わるとサイズか更新時刻が変わるので、古い絵が
+        # 残ることはない。200件まで (古いものから捨てる)。
+        self._thumb_cache = OrderedDict()
+        self._thumb_cache_max = 200
 
         self._resize_timer = QTimer(self, singleShot=True, interval=80)
         self._resize_timer.timeout.connect(self.perform_delayed_resize)
@@ -1360,6 +1368,16 @@ class MiniBrowserApp(QMainWindow):
         # 項目の識別子。壊れたリンクは video_path がないので lnk_path、
         # それもなければタイトルで代用する。
         return item.get("video_path") or item.get("lnk_path") or item.get("title")
+
+    @staticmethod
+    def _thumb_cache_key(path, w):
+        # サムネイルキャッシュのキー。画像が差し替わればサイズか
+        # 更新時刻が変わるので、古い絵が残ることはない。
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (path, st.st_size, st.st_mtime_ns, w)
 
     def _capture_scroll_anchor(self):
         """再読み込み前の表示位置を覚える。
@@ -1550,13 +1568,32 @@ class MiniBrowserApp(QMainWindow):
         vis_first, vis_last = row(top), row(top + vh)
         lo, hi = row(top - vh), row(top + 2 * vh)
         gen = self.signals.gen
-        for i in range(lo * COLUMNS, min((hi + 1) * COLUMNS, len(self.cards))):
+        # 画面内の行を先に要求し、次に前後のバッファ行を要求する。
+        # バッファ分を先に入れると、画面内のサムネイル表示が
+        # デコード待ちの後ろに回ってしまうため。
+        lo_i = lo * COLUMNS
+        hi_i = min((hi + 1) * COLUMNS, len(self.cards))
+        vis_i0 = vis_first * COLUMNS
+        vis_i1 = min((vis_last + 1) * COLUMNS, len(self.cards))
+        order = (
+            list(range(vis_i0, vis_i1))
+            + list(range(lo_i, vis_i0))
+            + list(range(vis_i1, hi_i))
+        )
+        for i in order:
             card = self.cards[i]
             path = card.item["image_path"]
             if not path:
                 continue
             w = int(card.thumb.width() * dpr)
             if card.thumb_req_w and w <= card.thumb_req_w * 1.15:
+                continue
+            # セッション内キャッシュにあればデコードしない。
+            key = self._thumb_cache_key(path, w)
+            if key is not None and key in self._thumb_cache:
+                self._thumb_cache.move_to_end(key)
+                card.thumb_req_w = w
+                card.set_image(QPixmap.fromImage(self._thumb_cache[key]))
                 continue
             card.thumb_req_w = w
             h = int(card.thumb.height() * dpr)
@@ -1573,7 +1610,14 @@ class MiniBrowserApp(QMainWindow):
             self.cards[idx].thumb_req_w = 0
             self.cards[idx].set_image_error()
         else:
-            self.cards[idx].set_image(QPixmap.fromImage(image))
+            card = self.cards[idx]
+            card.set_image(QPixmap.fromImage(image))
+            # デコード済みをセッション内キャッシュに残す。
+            key = self._thumb_cache_key(card.item["image_path"], card.thumb_req_w)
+            if key is not None:
+                self._thumb_cache[key] = image
+                while len(self._thumb_cache) > self._thumb_cache_max:
+                    self._thumb_cache.popitem(last=False)
 
     def show_image_popup(self, card_idx):
         if self._popup is not None:

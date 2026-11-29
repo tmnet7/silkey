@@ -9,7 +9,7 @@ Windows用。VLCは別途インストールしてください。無料・無保�
 
 ## ダウンロード
 
-[Releases](../../releases) から `Silkey-v3.3.zip` をダウンロードしてください。
+[Releases](../../releases) から `Silkey-v3.4.zip` をダウンロードしてください。
 ZIPを展開し、中の `Silkey.exe` をダブルクリックすれば起動します。
 exe だけコピーしても動きません。フォルダごと置いてください。
 
