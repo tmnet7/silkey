@@ -162,11 +162,30 @@ QToolTip { background-color: #1E293B; color: #F8FAFC; border: 1px solid #334155;
 """
 
 _SPLIT_RE = re.compile(r"[\s\x80-\U0010FFFF]")
+
 # v3.2: 出演者はフォルダ名の末尾にある ( ) または （ ）で括られた部分。
 # 後ろからスキャンし、閉じ括弧の後に文字があれば出演者なしとする。
 # それより前の括弧はタイトルの一部として残る。中身が複数人の場合は
 # スペースや 、・などで区切られているが、そのまま1行で表示する。
 _PERF_RE = re.compile(r"[（(]([^）)]*)[）)]")
+
+# v3.6: リンク (.lnk) の名前の末尾にある「 - ショートカット」
+# (区切りなしの「ショートカット」も) は Windows が付けた印。
+# タイトルとして解析する前に取り除き、出演者の後ろに緑で表示する。
+_SHORTCUT_RE = re.compile(r"\s*[-‐－]?\s*ショートカット$")
+
+
+def strip_shortcut_suffix(raw):
+    """末尾の「 - ショートカット」/「ショートカット」を取り除く。
+
+    (名前, 取り除いたか) を返す。リンクのときだけ使うこと。
+    普通のフォルダ名がたまたま「ショートカット」で終わる場合には
+    適用しない (呼び出し側でリンクかどうかを判定する)。
+    """
+    m = _SHORTCUT_RE.search(raw)
+    if not m:
+        return raw, False
+    return raw[: m.start()].strip(), True
 
 
 def parse_folder_name(raw):
@@ -1019,9 +1038,15 @@ class VideoCardWidget(QWidget):
         lay.setSpacing(4)
         lay.setSizeConstraint(QVBoxLayout.SetFixedSize)
 
-        self.model_no, title_text, performers = parse_folder_name(
-            item["title"]
-        )
+        # v3.6: リンクのときだけ、名前の末尾の「 - ショートカット」
+        # (区切りなしの「ショートカット」も) を取り除いてから分ける。
+        # 取り除かないと、括弧の後ろに文字があることになって
+        # 出演者が抽出できない。取り除いた印は出演者の後ろに緑で出す。
+        title_src = item["title"]
+        self._is_shortcut = False
+        if item.get("link") or item.get("lnk_path"):
+            title_src, self._is_shortcut = strip_shortcut_suffix(title_src)
+        self.model_no, title_text, performers = parse_folder_name(title_src)
 
         lbl = QLabel(self.model_no)
         lbl.setObjectName("model")
@@ -1098,24 +1123,39 @@ class VideoCardWidget(QWidget):
 
         v3.2: カードのタイトル表示は3行 (品番ラベル + タイトル + 出演者)。
         タイトルは白色、出演者は黄色で、長い場合は各行を「…」で切る。
+        v3.6: リンクのカードは出演者の後ろに緑の「ショートカット」を出す。
         1行ごとの省略には QFontMetrics.elidedText を使う
         (旧版の boundingRect による二分探索は不要になった)。
-        同じ (幅, タイトル, 出演者) ならキャッシュして即 return する。
+        同じ (幅, タイトル, 出演者, ショートカットか) ならキャッシュして即 return する。
         """
         w = self.thumb.width()
         if w <= 0:
             return
-        key = (w, self._title_text, self._performers)
+        key = (w, self._title_text, self._performers, self._is_shortcut)
         if self._elide_key == key:
             return
         fm = self.title_lbl.fontMetrics()
         title = fm.elidedText(self._title_text, Qt.ElideRight, w)
-        if self._performers:
-            perf = fm.elidedText(self._performers, Qt.ElideRight, w)
-            text = (
-                f"{html.escape(title)}<br>"
-                f'<span style="color:#FACC15">{html.escape(perf)}</span>'
-            )
+        if self._performers or self._is_shortcut:
+            if self._performers:
+                if self._is_shortcut:
+                    # 緑の「 ショートカット」の分を残して出演者を切る。
+                    sw = fm.horizontalAdvance(" ショートカット")
+                    perf = fm.elidedText(
+                        self._performers, Qt.ElideRight, max(0, w - sw)
+                    )
+                else:
+                    perf = fm.elidedText(self._performers, Qt.ElideRight, w)
+                line2 = (
+                    f'<span style="color:#FACC15">{html.escape(perf)}</span>'
+                )
+                if self._is_shortcut:
+                    line2 += (
+                        '<span style="color:#4ADE80"> ショートカット</span>'
+                    )
+            else:
+                line2 = '<span style="color:#4ADE80">ショートカット</span>'
+            text = f"{html.escape(title)}<br>{line2}"
         else:
             text = html.escape(title)
         self.title_lbl.setText(text)
