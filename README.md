@@ -1,6 +1,4 @@
-<img src="silkey-icon.png" width="128" alt="Silkey">
-
-# Silkey
+<img src="social-preview.png" width="720" alt="Silkey">
 
 Silkey — フォルダで整理した動画を、サムネイル付きでずらっと並べて見られる、軽い動画ファイラーです。
 設定もデータベースもいりません。フォルダを指定するだけで一覧になります。
