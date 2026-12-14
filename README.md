@@ -12,6 +12,24 @@ Windows用。VLCは別途インストールしてください。無料・無保�
 
 ※ジャケット、タイトル、出演者名はすべて架空のサンプルです。
 
+フォルダをこの形にしておくと、上の画面のようにカードで並びます。
+
+```text
+お気に入り\
+  MOV-001 星屑の港町 （George Washington）\
+    00_cover.jpg
+    movie.mp4
+  MOV-002 古城の冒険者たち （John Adams）\
+    00_cover.jpg
+    movie.mp4
+  MOV-003 銀河への窓 （Thomas Jefferson）\
+    00_cover.jpg
+    movie.mp4
+  ...
+```
+
+フォルダ名の先頭が品番、括弧の中が出演者として色分け表示され、フォルダ内の最初の画像がジャケットになります。
+
 ## ダウンロード
 
 [Releases](../../releases) から `Silkey-v3.6.zip` をダウンロードしてください。
