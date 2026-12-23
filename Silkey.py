@@ -76,8 +76,9 @@ from PySide6.QtGui import (
     QPainter, QPen, QPixmap, QPolygonF,
 )
 from PySide6.QtWidgets import (
-    QApplication, QGridLayout, QHBoxLayout, QLabel, QMainWindow,
-    QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
+    QApplication, QDialog, QGridLayout, QHBoxLayout, QLabel,
+    QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton,
+    QScrollArea, QSizePolicy,
     QSplitter, QStyle, QTreeView, QVBoxLayout, QWidget,
 )
 
@@ -139,6 +140,22 @@ QToolTip { background-color: #1E293B; color: #F8FAFC; border: 1px solid #334155;
 #reload { background-color: #334155; border: none; border-radius: 3px; padding: 4px 8px; }
 #reload:hover { background-color: #475569; }
 #reload:pressed { background-color: #1E293B; }
+/* v3.7: 動画なしフォルダもカード表示するトグル。
+   ON のときは動画なしカードのピンク枠と同系色にする。 */
+#toggle_cards {
+    background-color: #334155; color: #FFFFFF; font-weight: bold;
+    border: none; border-radius: 3px; padding: 4px 10px; font-size: 11px;
+}
+#toggle_cards:hover { background-color: #475569; }
+#toggle_cards:checked { background-color: #DB2777; }
+#toggle_cards:checked:hover { background-color: #EC4899; }
+QDialog { background-color: #1E293B; color: #F8FAFC; }
+QDialog QLabel { color: #F8FAFC; background: transparent; }
+QLineEdit {
+    background-color: #0F172A; color: #F8FAFC;
+    border: 1px solid #475569; border-radius: 3px; padding: 5px;
+}
+QLineEdit:focus { border: 1px solid #38BDF8; }
 #exit { background-color: #EF4444; padding: 4px 12px; }
 #exit:hover { background-color: #DC2626; }
 #exit:pressed { background-color: #B91C1C; padding-top: 6px; padding-bottom: 2px; }
@@ -146,15 +163,25 @@ QToolTip { background-color: #1E293B; color: #F8FAFC; border: 1px solid #334155;
 #play:hover { background-color: #0F766E; }
 #play:pressed { background-color: #115E59; padding-top: 7px; padding-bottom: 3px; }
 #play:disabled { background-color: #475569; color: #94A3B8; }
-#popup_btn { background-color: #334155; padding: 6px 12px; font-size: 12px; }
-#popup_btn:hover { background-color: #475569; }
-#popup_btn:pressed { background-color: #1E293B; }
+/* v3.7: 拡大画面の前後ボタンは品番の水色 (#38BDF8) と同系の青で
+   色付けし、黒い拡大画面でも目立つようにする。再生ボタンの
+   青緑 (#0D9488) とは色味を分けて、役割の違いも分かるように。 */
+#popup_btn { background-color: #0284C7; padding: 6px 12px; font-size: 14px; }
+#popup_btn:hover { background-color: #0EA5E9; }
+#popup_btn:pressed { background-color: #0369A1; padding-top: 8px; padding-bottom: 4px; }
+#popup_btn:disabled { background-color: #1E293B; color: #64748B; }
 
 #card { background-color: #1E293B; border: 1px solid #334155; border-radius: 4px; }
 #model { color: #38BDF8; font-weight: bold; font-size: 11px; }
 #title { color: #F8FAFC; font-size: 10px; }
 #thumb { background-color: #0F172A; border: 1px inset #334155; color: #64748B; }
 #card[broken="true"] { border: 1px solid #B45309; }
+/* v3.7: 動画のないフォルダのカードはピンク枠で区別する。 */
+#card[no_video="true"] { border: 2px solid #EC4899; }
+#thumb_no_video {
+    background-color: #2B1220; border: 1px solid #EC4899;
+    color: #F9A8D4; font-size: 13px; font-weight: bold;
+}
 #thumb_broken {
     background-color: #2B1D14; border: 1px solid #B45309;
     color: #FBBF24; font-size: 12px; font-weight: bold;
@@ -224,6 +251,101 @@ def split_title(raw):
     """先頭のASCIIトークンを品番、それ以外をタイトルとする。"""
     model, title, _ = parse_folder_name(raw)
     return model, title
+
+
+# v3.7: フォルダ名編集。Windows のファイル名に使えない文字と、
+# Silkey の命名ルール「品番 タイトル(出演者)」への適合を分けて見る。
+# 括弧は半角 ()、区切りは半角スペースにそろえる。
+_INVALID_NAME_CHARS = '\\/:*?"<>|'
+_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def _normalize_name_part(text):
+    return (
+        (text or "")
+        .replace("（", "(")
+        .replace("）", ")")
+        .replace("　", " ")
+        .strip()
+    )
+
+
+def build_folder_name(model, title, performers):
+    """品番・タイトル・出演者からフォルダ名を組み立てる。
+
+    区切りは半角スペース、出演者の括弧は半角 () にそろえる。
+    空の項目は省く (その場合は validate 側で警告になる)。
+    """
+    model = _normalize_name_part(model)
+    title = _normalize_name_part(title)
+    performers = _normalize_name_part(performers)
+    # 出演者欄に括弧まで書かれていたら外側の括弧は外す。
+    if performers.startswith("(") and performers.endswith(")"):
+        performers = performers[1:-1].strip()
+    parts = [p for p in (model, title) if p]
+    name = " ".join(parts)
+    if performers:
+        # 出演者の括弧の前に区切りスペースは置かない。
+        name = f"{name}({performers})" if name else f"({performers})"
+    return name
+
+
+def validate_folder_name(model, title, performers):
+    """(エラー一覧, 警告一覧) を返す。
+
+    エラーはフォルダ名として使えないもの (変更不可)。
+    警告は命名ルールに合っていないもの (確認のうえ変更可)。
+    """
+    model = _normalize_name_part(model)
+    title = _normalize_name_part(title)
+    performers = _normalize_name_part(performers)
+    if performers.startswith("(") and performers.endswith(")"):
+        performers = performers[1:-1].strip()
+    name = build_folder_name(model, title, performers)
+    errors, warnings = [], []
+
+    bad = sorted({c for c in name if c in _INVALID_NAME_CHARS or ord(c) < 32})
+    if bad:
+        errors.append(
+            "フォルダ名に使えない文字が含まれています: " + " ".join(bad)
+        )
+    if not name:
+        errors.append("フォルダ名が空です。")
+    if name.endswith((".", " ")):
+        errors.append("フォルダ名の末尾にピリオドやスペースは使えません。")
+    if name.split(".")[0].upper() in _RESERVED_NAMES:
+        errors.append("Windows の予約名はフォルダ名に使えません。")
+    if len(name) > 255:
+        errors.append("フォルダ名が長すぎます (255文字まで)。")
+
+    if not model:
+        warnings.append("品番が空です。")
+    elif any(c.isspace() for c in model) or not model.isascii():
+        warnings.append("品番はスペースのない半角文字が命名ルールです。")
+    if "(" in model or ")" in model:
+        warnings.append("品番に括弧が含まれています。")
+    if not title:
+        warnings.append("タイトルが空です。")
+    if "(" in performers or ")" in performers:
+        warnings.append("出演者に括弧が含まれています。")
+    # 組み立てた名前を読み直して、元の3項目に戻るか確かめる。
+    # 戻らない場合は、カード表示で意図と違う分け方になる。
+    if name and not errors:
+        m2, t2, p2 = parse_folder_name(name)
+        if (m2, t2, p2) != (
+            model,
+            title or "（タイトルなし）",
+            performers,
+        ):
+            warnings.append(
+                "この名前では、カード表示で品番・タイトル・出演者が"
+                "入力と違う分け方になる可能性があります。"
+            )
+    return errors, warnings
 
 
 def make_reload_icon(size=18, dpr=1.0, color="#F8FAFC"):
@@ -572,13 +694,19 @@ def _media_for_path(path):
     return _find_media(path)
 
 
-def scan_folder(title, path):
+def scan_folder(title, path, include_no_video=False):
     try:
         video, image = _media_for_path(path)
     except OSError:
         return None, True
-    if video:
-        return {"title": title, "image_path": image, "video_path": video}, False
+    if video or include_no_video:
+        return {
+            "title": title,
+            "image_path": image,
+            "video_path": video,
+            "folder_path": path,
+            "no_video": not video,
+        }, False
     return None, False
 
 
@@ -594,9 +722,9 @@ def _broken_item(title, reason, label, link=None, lnk_path=None):
     }
 
 
-def scan_entry(title, path, is_lnk):
+def scan_entry(title, path, is_lnk, include_no_video=False):
     if not is_lnk:
-        return scan_folder(title, path)
+        return scan_folder(title, path, include_no_video)
     r = read_lnk(path)
     win = r.get("target") or (r.get("net_target") if ON_WINDOWS else None)
     if not win:
@@ -626,8 +754,11 @@ def scan_entry(title, path, is_lnk):
                 "image_path": image,
                 "video_path": video,
                 "link": target,
+                "lnk_path": path,
+                "folder_path": target if os.path.isdir(target) else None,
+                "no_video": not video,
             }
-            if video
+            if video or include_no_video
             else None
         )
         return item, False
@@ -640,12 +771,14 @@ def scan_entry(title, path, is_lnk):
     return _broken_item(title, reason, label, win, path), False
 
 
-def scan_entry_safe(title, path, is_lnk, is_cancelled=None):
+def scan_entry_safe(
+    title, path, is_lnk, is_cancelled=None, include_no_video=False
+):
     """想定外の例外でスキャン全体が止まらないよう、失敗は壊れカードとして返す。"""
     if is_cancelled and is_cancelled():
         return None, False
     try:
-        return scan_entry(title, path, is_lnk)
+        return scan_entry(title, path, is_lnk, include_no_video)
     except Exception as e:
         return (
             _broken_item(
@@ -670,9 +803,11 @@ class WorkerSignals(QObject):
 
 
 class ScanTask(QRunnable):
-    def __init__(self, sig, gen, root):
+    def __init__(self, sig, gen, root, include_no_video=False):
         super().__init__()
         self.sig, self.gen, self.root = sig, gen, root
+        # v3.7: True のとき動画のないフォルダもカードとして返す。
+        self.include_no_video = include_no_video
 
     def run(self):
         cancelled = lambda: self.gen != self.sig.gen
@@ -725,7 +860,10 @@ class ScanTask(QRunnable):
             )
             try:
                 mapped = ex.map(
-                    lambda t: scan_entry_safe(*t, cancelled), entries
+                    lambda t: scan_entry_safe(
+                        *t, cancelled, self.include_no_video
+                    ),
+                    entries,
                 )
                 for t, result in zip(entries, mapped):
                     if cancelled():
@@ -737,7 +875,12 @@ class ScanTask(QRunnable):
             for t in entries:
                 if cancelled():
                     return
-                handle(t, scan_entry_safe(*t, cancelled))
+                handle(
+                    t,
+                    scan_entry_safe(
+                        *t, cancelled, self.include_no_video
+                    ),
+                )
         if pending and not cancelled():
             self.sig.chunk.emit(self.gen, pending)
         if not cancelled():
@@ -772,10 +915,15 @@ class ThumbTask(QRunnable):
 
 class ClickableLabel(QLabel):
     clicked = Signal()
+    double_clicked = Signal()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self.clicked.emit()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.double_clicked.emit()
 
     def contextMenuEvent(self, event):
         event.ignore()
@@ -848,16 +996,56 @@ class ImagePopup(QWidget):
         # 下部コントロールバー（＜、再生、＞ボタン）
         nav = QHBoxLayout()
         nav.setContentsMargins(0, 0, 0, 0)
-        nav.setSpacing(10)
-        self.btn_prev = self._make_btn("＜", "popup_btn", 50, lambda: self._go(-1))
-        self.btn_play = self._make_btn("再生", "play", 70, self.play_video)
-        self.btn_next = self._make_btn("＞", "popup_btn", 50, lambda: self._go(1))
+        # 間隔は 0 にする。左右ボタンが同じ幅で伸縮が等分なので、
+        # 再生ボタンの中心が画面中央に来て、左右も中心から
+        # 等距離・等間隔になる (spacing があると中心がずれる)。
+        nav.setSpacing(0)
+        self.btn_prev = self._make_btn("＜", "popup_btn", 64, lambda: self._go(-1))
+        self.btn_play = self._make_btn("再生", "play", 88, self.play_video)
+        self.btn_next = self._make_btn("＞", "popup_btn", 64, lambda: self._go(1))
         nav.addWidget(self.btn_prev)
         nav.addStretch()
         nav.addWidget(self.btn_play)
         nav.addStretch()
         nav.addWidget(self.btn_next)
         layout.addLayout(nav)
+
+        # v3.7: 拡大画像の下部 (再生ボタンの上) に品番・タイトル・
+        # 出演者を重ねる。
+        # カードに戻らなくても、どの作品か分かるようにするため。
+        # 色はカードと同じ (品番 #38BDF8 / タイトル #F8FAFC /
+        # 出演者 #FACC15)。帯は半透明にして画像を隠しすぎない。
+        # マウスイベントは透過するので、画像クリックで閉じる
+        # 従来の挙動はそのまま使える。
+        self._overlay_texts = ("", "", "", False)
+        self._play_desired_w = 88
+        self.info_overlay = QWidget(self)
+        self.info_overlay.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.info_overlay.setStyleSheet(
+            "background-color: rgba(15, 23, 42, 185);"
+        )
+        ov = QVBoxLayout(self.info_overlay)
+        ov.setContentsMargins(12, 6, 12, 6)
+        ov.setSpacing(1)
+        self._ov_labels = []
+        for color, size, bold in (
+            ("#38BDF8", 15, True),   # 品番
+            ("#F8FAFC", 14, False),  # タイトル
+            ("#FACC15", 14, False),  # 出演者 (+ 緑のショートカット)
+        ):
+            lbl = QLabel()
+            lbl.setAlignment(Qt.AlignCenter)
+            lbl.setWordWrap(False)
+            lbl.setTextFormat(Qt.RichText)
+            weight = "bold" if bold else "normal"
+            lbl.setStyleSheet(
+                f"background: transparent; color: {color};"
+                f" font-size: {size}px; font-weight: {weight};"
+            )
+            lbl.setAttribute(Qt.WA_TransparentForMouseEvents)
+            ov.addWidget(lbl)
+            self._ov_labels.append(lbl)
+        self.info_overlay.hide()
 
         self.update_content()
 
@@ -910,11 +1098,32 @@ class ImagePopup(QWidget):
         self.btn_next.setEnabled(self.card_idx < len(cards) - 1)
         can_play = bool(item.get("video_path") and not item.get("broken"))
         self.btn_play.setEnabled(can_play)
+        # v3.7: 動画なしカードの拡大では、再生ボタンの位置に
+        # グレーで「動画がありません」と出す (無効表示のまま)。
+        self.btn_play.setText(
+            "動画がありません" if item.get("no_video") else "再生"
+        )
+        # 「動画がありません」は88pxでは切れるので、そのときだけ広げる。
+        # 左右の伸縮が等分なので、中心は画面中央のまま動かない。
+        self._play_desired_w = 140 if item.get("no_video") else 88
+        self._layout_nav_buttons()
+
+        # v3.7: 表示中のカードの品番・タイトル・出演者を帯へ渡す。
+        # 前後移動 (_go) でもここを通るので、帯も一緒に切り替わる。
+        self._overlay_texts = (
+            card.model_no,
+            card._title_text,
+            card._performers,
+            card._is_shortcut,
+        )
+        self._position_overlay()
 
         self._last = None
         if self._pixmap.isNull():
             if item.get("broken"):
                 msg = "リンク切れ"
+            elif item.get("no_video"):
+                msg = "動画がありません。"
             elif not item.get("image_path"):
                 msg = "画像なし"
             else:
@@ -922,6 +1131,79 @@ class ImagePopup(QWidget):
             self.img_label.setText(msg)
         elif self.isVisible():
             self._fit()
+
+    def _position_overlay(self):
+        """v3.7: 情報帯を、実際に表示される画像の下部へ合わせる。
+
+        画像は縦横比を保って中央に置かれるため、余白 (黒帯) ではなく
+        画像そのものの矩形を計算して幅と左右を合わせ、帯の下端は
+        画像表示域の下端 (再生ボタンのすぐ上) にそろえる。
+        空の項目の行は出さない。長い行は帯の幅で省略する。
+        """
+        model, title, performers, is_shortcut = self._overlay_texts
+        lines = [model, title, performers]
+        if not any(lines) and not is_shortcut:
+            self.info_overlay.hide()
+            return
+
+        area = self.img_label.geometry()
+        if area.width() <= 1 or area.height() <= 1:
+            return
+        if self._pixmap.isNull():
+            img_rect = QRect(area)
+        else:
+            size = self._pixmap.size().scaled(
+                area.size(), Qt.KeepAspectRatio
+            )
+            img_rect = QRect(
+                area.x() + (area.width() - size.width()) // 2,
+                area.y() + (area.height() - size.height()) // 2,
+                size.width(),
+                size.height(),
+            )
+
+        width = max(1, img_rect.width())
+        text_w = max(1, width - 24)  # 左右マージン 12px ずつ
+        visible = 0
+        for lbl, text in zip(self._ov_labels, lines):
+            if not text and not (lbl is self._ov_labels[2] and is_shortcut):
+                lbl.hide()
+                continue
+            fm = lbl.fontMetrics()
+            if lbl is self._ov_labels[2] and is_shortcut:
+                # カードと同じく、緑の「 ショートカット」の分を残す。
+                sw = fm.horizontalAdvance(" ショートカット")
+                shown = fm.elidedText(
+                    text, Qt.ElideRight, max(0, text_w - sw)
+                )
+                rich = html.escape(shown)
+                if shown:
+                    rich += " "
+                rich += (
+                    '<span style="color:#4ADE80">ショートカット</span>'
+                )
+                lbl.setText(rich)
+            else:
+                lbl.setText(
+                    html.escape(fm.elidedText(text, Qt.ElideRight, text_w))
+                )
+            lbl.show()
+            visible += 1
+
+        line_h = max(
+            lbl.fontMetrics().height() for lbl in self._ov_labels
+        )
+        height = visible * (line_h + 1) + 11
+        # 画像が帯より低い極端な場合でも、画像の下端より下へ出さない。
+        height = min(height, img_rect.height())
+        self.info_overlay.setGeometry(
+            img_rect.x(),
+            area.y() + area.height() - height,
+            width,
+            height,
+        )
+        self.info_overlay.raise_()
+        self.info_overlay.show()
 
     def _go(self, delta):
         i = self.card_idx + delta
@@ -952,6 +1234,7 @@ class ImagePopup(QWidget):
         )
         pm.setDevicePixelRatio(dpr)
         self.img_label.setPixmap(pm)
+        self._position_overlay()
 
     def wheelEvent(self, event):
         angle = event.angleDelta().y()
@@ -990,9 +1273,31 @@ class ImagePopup(QWidget):
         self.setFocus()
         self._timer.start()
 
+    def _layout_nav_buttons(self):
+        """下部ボタンの幅を窓幅に合わせ、最小化でも重ならないようにする。
+
+        通常は左右64px・再生88px (動画なしは140px)。窓が狭いときは
+        まず左右を、次に再生ボタンを縮める。左右同幅・伸縮等分なので
+        再生ボタンの中心は画面中央のまま。
+        """
+        avail = max(0, self.width() - self.BORDER * 2)
+        play_w = self._play_desired_w
+        side_w = 64
+        if side_w * 2 + play_w > avail:
+            side_w = max(36, (avail - play_w) // 2)
+        if side_w * 2 + play_w > avail:
+            play_w = max(60, avail - side_w * 2)
+        self.btn_prev.setFixedWidth(side_w)
+        self.btn_next.setFixedWidth(side_w)
+        self.btn_play.setFixedWidth(play_w)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._layout_nav_buttons()
         self._timer.start()
+        # レイアウト確定後の画像領域で帯を置き直す (30ms 後の _fit でも
+        # 置き直すので、ここは即時追随のためのもの)。
+        self._position_overlay()
 
     def keyPressEvent(self, event):
         key = event.key()
@@ -1010,6 +1315,7 @@ class VideoCardWidget(QWidget):
     play_clicked = Signal(str)
     thumb_clicked = Signal(int)
     context_requested = Signal(object, QPoint)
+    folder_open_requested = Signal(str)
 
     def __init__(self, item, card_w, dpr, index):
         super().__init__()
@@ -1021,6 +1327,12 @@ class VideoCardWidget(QWidget):
         if broken:
             self.setProperty("broken", True)
             tip += f"<br>⚠ {html.escape(broken)}"
+        if item.get("no_video"):
+            # v3.7: 動画なしカードはピンク枠 (スタイル側) で区別する。
+            self.setProperty("no_video", True)
+            tip += "<br>動画がありません。"
+            if not item.get("image_path") and item.get("folder_path"):
+                tip += "<br>ダブルクリックでこのフォルダへ移動"
         if item.get("link"):
             prefix = "保存されているリンク先: " if broken else "→ "
             tip += f"<br>🔗 {prefix}{html.escape(item['link'])}"
@@ -1072,6 +1384,13 @@ class VideoCardWidget(QWidget):
             self.thumb = ClickableLabel("⚠\n" + item["broken_label"])
             self.thumb.setObjectName("thumb_broken")
             self.thumb.setWordWrap(True)
+        elif item.get("no_video") and not item.get("image_path"):
+            # 画像もないときだけサムネイル欄にメッセージを出す。
+            # ジャケット画像がある場合は通常どおり表示し、
+            # 「動画がありません」は再生ボタンの位置に出す。
+            self.thumb = ClickableLabel("動画がありません。")
+            self.thumb.setObjectName("thumb_no_video")
+            self.thumb.setWordWrap(True)
         else:
             msg = "読込中..." if item["image_path"] else "画像なし"
             self.thumb = ClickableLabel(msg)
@@ -1079,6 +1398,9 @@ class VideoCardWidget(QWidget):
         self.thumb.setAlignment(Qt.AlignCenter)
         self.thumb.setToolTip(self._tip)
         self.thumb.clicked.connect(self._on_thumb_click)
+        self.thumb.double_clicked.connect(self._open_folder_if_empty)
+        if self._is_empty_folder():
+            self.thumb.setCursor(Qt.PointingHandCursor)
         lay.addWidget(self.thumb)
 
         self.btn_play = QPushButton("再生")
@@ -1086,6 +1408,9 @@ class VideoCardWidget(QWidget):
         self.btn_play.setToolTip(self._tip)
         if broken:
             self.btn_play.setText("リンク切れ")
+            self.btn_play.setEnabled(False)
+        elif item.get("no_video"):
+            self.btn_play.setText("動画がありません")
             self.btn_play.setEnabled(False)
         else:
             self.btn_play.setCursor(Qt.PointingHandCursor)
@@ -1183,6 +1508,27 @@ class VideoCardWidget(QWidget):
     def contextMenuEvent(self, event):
         self.context_requested.emit(self, event.globalPos())
 
+    def _is_empty_folder(self):
+        # v3.7: 動画もジャケット画像もないフォルダだけ、
+        # ダブルクリックで中へ移動できる。
+        return bool(
+            self.item.get("no_video")
+            and not self.item.get("image_path")
+            and not self.item.get("broken")
+            and self.item.get("folder_path")
+        )
+
+    def _open_folder_if_empty(self):
+        if self._is_empty_folder():
+            self.folder_open_requested.emit(self.item["folder_path"])
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton and self._is_empty_folder():
+            self._open_folder_if_empty()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def _on_thumb_click(self):
         if self.item.get("image_path") and not self.item.get("broken"):
             self.thumb_clicked.emit(self.index)
@@ -1203,6 +1549,91 @@ class VideoCardWidget(QWidget):
             self.btn_play.setText("再生")
         except RuntimeError:
             pass
+
+
+class FolderNameEditDialog(QDialog):
+    """v3.7: 品番・タイトル・出演者を入力してフォルダ名を編集する。
+
+    組み立てた名前をその場で見せ、使えない文字はエラー (変更不可)、
+    命名ルールに合わない点は警告として表示する。
+    括弧は半角 ()、区切りは半角スペースにそろえる。
+    """
+
+    def __init__(self, model, title, performers, note="", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("フォルダ名の編集")
+        self.setMinimumWidth(460)
+        lay = QVBoxLayout(self)
+        lay.setSpacing(8)
+
+        self.edits = {}
+        for key, label, value in (
+            ("model", "品番", model),
+            ("title", "タイトル", title),
+            ("performers", "出演者", performers),
+        ):
+            row = QHBoxLayout()
+            lbl = QLabel(label)
+            lbl.setFixedWidth(64)
+            edit = QLineEdit(value)
+            edit.textChanged.connect(self._refresh)
+            row.addWidget(lbl)
+            row.addWidget(edit, 1)
+            lay.addLayout(row)
+            self.edits[key] = edit
+
+        self.lbl_preview = QLabel()
+        self.lbl_preview.setWordWrap(True)
+        lay.addWidget(self.lbl_preview)
+        self.lbl_message = QLabel()
+        self.lbl_message.setWordWrap(True)
+        lay.addWidget(self.lbl_message)
+        if note:
+            lbl_note = QLabel(note)
+            lbl_note.setWordWrap(True)
+            lbl_note.setStyleSheet("color: #94A3B8; font-size: 11px;")
+            lay.addWidget(lbl_note)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        self.btn_change = QPushButton("変更")
+        self.btn_change.setObjectName("play")
+        self.btn_change.setCursor(Qt.PointingHandCursor)
+        self.btn_change.clicked.connect(self.accept)
+        btn_cancel = QPushButton("キャンセル")
+        btn_cancel.setCursor(Qt.PointingHandCursor)
+        btn_cancel.clicked.connect(self.reject)
+        buttons.addWidget(self.btn_change)
+        buttons.addWidget(btn_cancel)
+        lay.addLayout(buttons)
+        self._refresh()
+        self.edits["title"].setFocus()
+
+    def values(self):
+        return tuple(
+            self.edits[k].text() for k in ("model", "title", "performers")
+        )
+
+    def built_name(self):
+        return build_folder_name(*self.values())
+
+    def warnings(self):
+        return validate_folder_name(*self.values())[1]
+
+    def _refresh(self):
+        errors, warnings = validate_folder_name(*self.values())
+        self.lbl_preview.setText(f"新しい名前: {self.built_name()}")
+        if errors:
+            self.lbl_message.setText("\n".join(errors))
+            self.lbl_message.setStyleSheet("color: #F87171;")
+        elif warnings:
+            self.lbl_message.setText(
+                "⚠ " + "\n⚠ ".join(warnings)
+            )
+            self.lbl_message.setStyleSheet("color: #FACC15;")
+        else:
+            self.lbl_message.setText("")
+        self.btn_change.setEnabled(not errors)
 
 
 class MiniBrowserApp(QMainWindow):
@@ -1238,6 +1669,9 @@ class MiniBrowserApp(QMainWindow):
         )
         self.items = []
         self.cards = []
+        # v3.7: 動画のないフォルダもカード表示するか (最上段トグル)。
+        # 設定には保存しない (起動時は動画のあるフォルダだけ)。
+        self.show_no_video = False
         self.render_index = 0
         self.saved_tree_width = 190
         self._popup = None
@@ -1277,6 +1711,7 @@ class MiniBrowserApp(QMainWindow):
         self._scan_done_gen = -1
 
         self._build_gui()
+        self._update_parent_button()
         _split = self._settings.value("splitter")
         if _split:
             self.splitter.restoreState(_split)
@@ -1313,6 +1748,25 @@ class MiniBrowserApp(QMainWindow):
         self.btn_reload.setCursor(Qt.PointingHandCursor)
         self.btn_reload.clicked.connect(self.on_reload_clicked)
         bar.addWidget(self.btn_reload)
+        bar.addSpacing(6)
+
+        self.btn_no_video = QPushButton("動画なしも表示")
+        self.btn_no_video.setObjectName("toggle_cards")
+        self.btn_no_video.setCheckable(True)
+        self.btn_no_video.setToolTip(
+            "動画の入っていないフォルダも、ピンク枠のカードで表示します"
+        )
+        self.btn_no_video.setCursor(Qt.PointingHandCursor)
+        self.btn_no_video.clicked.connect(self.on_toggle_no_video)
+        bar.addWidget(self.btn_no_video)
+        bar.addSpacing(6)
+
+        self.btn_parent = QPushButton("↑ 親フォルダ")
+        self.btn_parent.setObjectName("toggle")
+        self.btn_parent.setToolTip("親フォルダへ移動")
+        self.btn_parent.setCursor(Qt.PointingHandCursor)
+        self.btn_parent.clicked.connect(self.on_parent_clicked)
+        bar.addWidget(self.btn_parent)
         bar.addSpacing(10)
 
         tag = QLabel("選択パス:")
@@ -1445,7 +1899,12 @@ class MiniBrowserApp(QMainWindow):
     def _anchor_key(item):
         # 項目の識別子。壊れたリンクは video_path がないので lnk_path、
         # それもなければタイトルで代用する。
-        return item.get("video_path") or item.get("lnk_path") or item.get("title")
+        return (
+            item.get("video_path")
+            or item.get("lnk_path")
+            or item.get("folder_path")
+            or item.get("title")
+        )
 
     @staticmethod
     def _thumb_cache_key(path, w):
@@ -1552,12 +2011,33 @@ class MiniBrowserApp(QMainWindow):
         else:
             self._scroll_anchor = None
 
+    def navigate_to(self, path):
+        if not path or not os.path.isdir(path):
+            return
+        self.parent_dir = path
+        self.lbl_path.set_full_text(path)
+        self._update_parent_button()
+        idx = self.file_model.index(path)
+        if idx.isValid():
+            self.tree_view.setCurrentIndex(idx)
+            self.tree_view.scrollTo(idx)
+        self.load_items()
+
+    def _update_parent_button(self):
+        parent = os.path.dirname(os.path.abspath(self.parent_dir))
+        self.btn_parent.setEnabled(
+            os.path.abspath(self.parent_dir) != parent
+        )
+
+    def on_parent_clicked(self):
+        parent = os.path.dirname(os.path.abspath(self.parent_dir))
+        if parent != os.path.abspath(self.parent_dir):
+            self.navigate_to(parent)
+
     def on_tree_item_clicked(self, index):
         path = self.file_model.filePath(index)
         if path:
-            self.parent_dir = path
-            self.lbl_path.set_full_text(path)
-            self.load_items()
+            self.navigate_to(path)
 
     def load_items(self):
         self.signals.gen += 1
@@ -1571,7 +2051,12 @@ class MiniBrowserApp(QMainWindow):
         self.render_index = 0
         self.lbl_status.setText("読み込み中…")
         self._reset_grid()
-        task = ScanTask(self.signals, self.signals.gen, self.parent_dir)
+        task = ScanTask(
+            self.signals,
+            self.signals.gen,
+            self.parent_dir,
+            self.show_no_video,
+        )
         QThreadPool.globalInstance().start(task)
 
     def _on_chunk(self, gen, items):
@@ -1590,7 +2075,10 @@ class MiniBrowserApp(QMainWindow):
             return
         self._scan_done_gen = gen
         nb = sum(1 for i in self.items if i.get("broken"))
-        status = f"{len(self.items) - nb}件"
+        nv = sum(1 for i in self.items if i.get("no_video"))
+        status = f"{len(self.items) - nb - nv}件"
+        if nv:
+            status += f"  動画なし {nv}"
         if nb:
             status += f"  ⚠ 追えないリンク {nb}"
         if failed:
@@ -1599,7 +2087,11 @@ class MiniBrowserApp(QMainWindow):
             status += f"  動画なし {len(skipped)}"
         self.lbl_status.setText(status)
         if not self.items:
-            self.lbl_empty.setText("動画が見つかりません")
+            self.lbl_empty.setText(
+                "フォルダが見つかりません"
+                if self.show_no_video
+                else "動画が見つかりません"
+            )
         # 描画がスキャンより先に終わっていた場合の、復元の最後の機会。
         self._restore_scroll_anchor()
 
@@ -1615,6 +2107,7 @@ class MiniBrowserApp(QMainWindow):
             card.play_clicked.connect(self.play_default)
             card.thumb_clicked.connect(self.show_image_popup)
             card.context_requested.connect(self.show_card_menu)
+            card.folder_open_requested.connect(self.navigate_to)
             self.cards.append(card)
             self.grid_layout.addWidget(card, *divmod(i, COLUMNS))
         self.grid_container.setUpdatesEnabled(True)
@@ -1712,10 +2205,26 @@ class MiniBrowserApp(QMainWindow):
         if self._popup is popup:
             self._popup = None
 
+    def on_toggle_no_video(self, checked):
+        # v3.7: 動画なしフォルダのカード表示を切り替える。
+        # 表示位置はできるだけ保ったまま読み直す。
+        self.show_no_video = bool(checked)
+        anchor = self._capture_scroll_anchor()
+        self.load_items()
+        self._scroll_anchor_last_max = -1
+        if anchor is not None:
+            key, idx, dy = anchor
+            self._scroll_anchor = (self.signals.gen, key, idx, dy)
+        else:
+            self._scroll_anchor = None
+
     def show_card_menu(self, card, pos):
         menu = QMenu(self)
         clip = QApplication.clipboard()
-        entries = [("品番をコピー", lambda: clip.setText(card.model_no))]
+        entries = [
+            ("フォルダ名を編集", lambda: self.edit_folder_name(card)),
+            ("品番をコピー", lambda: clip.setText(card.model_no)),
+        ]
         if card.item.get("broken"):
             if card.item.get("lnk_path"):
                 entries.append((
@@ -1728,7 +2237,9 @@ class MiniBrowserApp(QMainWindow):
                     lambda: clip.setText(card.item["link"]),
                 ))
         else:
-            folder = os.path.dirname(card.item["video_path"])
+            folder = card.item.get("folder_path") or os.path.dirname(
+                card.item["video_path"]
+            )
             entries += [
                 ("パスをコピー", lambda: self.copy_path(folder)),
                 ("フォルダをエクスプローラーで開く", lambda: self.open_folder(folder)),
@@ -1737,6 +2248,87 @@ class MiniBrowserApp(QMainWindow):
             menu.addAction(text).triggered.connect(fn)
         menu.exec(pos)
         menu.deleteLater()
+
+    def edit_folder_name(self, card):
+        """v3.7: 右クリックから品番・タイトル・出演者を編集して改名する。
+
+        通常カードはフォルダ自体を、ショートカットカードは
+        ショートカット (.lnk) の名前を変更する (リンク先フォルダは
+        触らない)。「 - ショートカット」の印は付け直す。
+        """
+        item = card.item
+        lnk_path = item.get("lnk_path")
+        if lnk_path:
+            source = lnk_path
+            base = os.path.basename(source)
+            stem = base[:-4] if base.lower().endswith(".lnk") else base
+            stem, had_suffix = strip_shortcut_suffix(stem)
+            note = (
+                "ショートカットの名前を変更します。"
+                "リンク先のフォルダは変更しません。"
+            )
+        else:
+            source = item.get("folder_path") or os.path.dirname(
+                item["video_path"]
+            )
+            stem = os.path.basename(source)
+            had_suffix = False
+            note = ""
+        model = "" if card.model_no in ("", "（なし）") else card.model_no
+        title = (
+            "" if card._title_text == "（タイトルなし）" else card._title_text
+        )
+        dlg = FolderNameEditDialog(
+            model, title, card._performers, note, self
+        )
+        if dlg.exec() != QDialog.Accepted:
+            return
+        warnings = list(dlg.warnings())
+        # フォルダ名自体は255文字までだが、フルパスが260文字を
+        # 超えると開けないアプリが出てくるので警告する。
+        dest_preview = os.path.join(
+            os.path.dirname(source), dlg.built_name()
+        )
+        if len(dest_preview) >= 260:
+            warnings.append(
+                f"フルパスが{len(dest_preview)}文字あります。"
+                "260文字を超えると開けないアプリがあります。"
+            )
+        if warnings:
+            answer = QMessageBox.question(
+                self,
+                "命名ルールの警告",
+                "命名ルールに合っていない点があります:\n"
+                + "\n".join(f"・{w}" for w in warnings)
+                + "\n\nこのまま変更しますか?",
+            )
+            if answer != QMessageBox.Yes:
+                return
+        new_stem = dlg.built_name()
+        if had_suffix:
+            new_stem += " - ショートカット"
+        new_base = new_stem + (".lnk" if lnk_path else "")
+        dest = os.path.join(os.path.dirname(source), new_base)
+        if os.path.normcase(dest) == os.path.normcase(source):
+            return
+        if os.path.exists(dest):
+            QMessageBox.warning(
+                self,
+                "フォルダ名の編集",
+                f"同じ名前が既にあります:\n{new_base}",
+            )
+            return
+        try:
+            os.rename(source, dest)
+        except OSError as e:
+            QMessageBox.critical(
+                self,
+                "フォルダ名の編集",
+                f"名前を変更できませんでした:\n{e}",
+            )
+            return
+        # 改名後の並びで読み直す (表示位置はできるだけ保つ)。
+        self.on_reload_clicked()
 
     def open_link(self, lnk_path):
         try:
