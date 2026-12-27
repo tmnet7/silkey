@@ -88,7 +88,7 @@ except ImportError:
     from PySide6.QtWidgets import QFileSystemModel
 
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif")
-VIDEO_EXTS = (".avi", ".mkv", ".mp4", ".wmv", ".mpg", ".mpeg", ".mov", ".m4v", ".webm", ".flv", ".ts", ".m2ts", ".mts", ".3gp")
+VIDEO_EXTS = (".avi", ".mkv", ".mp4", ".wmv", ".mpg", ".mpeg", ".mov", ".m4v", ".webm", ".flv", ".ts", ".m2ts", ".mts", ".3gp", ".m3u8")
 VLC_PATHS = (
     r"C:\Program Files\VideoLAN\VLC\vlc.exe",
     r"C:\Program Files (x86)\VideoLAN\VLC\vlc.exe",
